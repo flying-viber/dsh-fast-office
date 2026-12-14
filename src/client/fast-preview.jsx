@@ -13,6 +13,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { renderAsync as renderDocxAsync } from 'docx-preview';
 import * as XLSX from 'xlsx';
 import { parsePptxManifest, parsePptxPreview } from './pptx-preview.js';
+import {
+  extractXlsxStyles,
+  resolveSheetCellStyle,
+  resolveSheetJsFallbackStyle,
+} from './xlsx-styles.js';
 import { t } from './i18n.js';
 
 const FAST_PREVIEW_EXTS = {
@@ -104,7 +109,7 @@ function measureDisplayChars(text) {
 }
 
 function XlsxFastPreview({ bytes, onReady, onFallback }) {
-  const [workbook, setWorkbook] = useState(null);
+  const [parsed, setParsed] = useState(null);
   const [activeSheet, setActiveSheet] = useState(0);
   const [rowLimit, setRowLimit] = useState(INITIAL_ROW_LIMIT);
 
@@ -112,31 +117,46 @@ function XlsxFastPreview({ bytes, onReady, onFallback }) {
     let cancelled = false;
     if (!bytes) return undefined;
     const started = performance.now();
-    try {
-      const wb = XLSX.read(new Uint8Array(bytes), {
-        type: 'array',
-        cellDates: true,
-        cellStyles: true,
-      });
-      if (!cancelled) {
-        setWorkbook(wb);
-        setActiveSheet(0);
-        setRowLimit(INITIAL_ROW_LIMIT);
-        onReady?.(Math.round(performance.now() - started));
+
+    const load = async () => {
+      try {
+        const u8 = new Uint8Array(bytes);
+        const [wb, stylesBySheet] = await Promise.all([
+          Promise.resolve().then(() =>
+            XLSX.read(u8, {
+              type: 'array',
+              cellDates: true,
+              cellStyles: true,
+            }),
+          ),
+          extractXlsxStyles(u8).catch(() => null),
+        ]);
+        if (!cancelled) {
+          setParsed({ workbook: wb, stylesBySheet });
+          setActiveSheet(0);
+          setRowLimit(INITIAL_ROW_LIMIT);
+          onReady?.(Math.round(performance.now() - started));
+        }
+      } catch (error) {
+        if (!cancelled) onFallback?.(error);
       }
-    } catch (error) {
-      if (!cancelled) onFallback?.(error);
-    }
+    };
+
+    load();
     return () => {
       cancelled = true;
     };
   }, [bytes, onReady, onFallback]);
+
+  const workbook = parsed ? parsed.workbook : null;
+  const stylesBySheet = parsed ? parsed.stylesBySheet : null;
 
   const sheetData = useMemo(() => {
     if (!workbook || !workbook.SheetNames || workbook.SheetNames.length === 0) return null;
     const name = workbook.SheetNames[activeSheet] || workbook.SheetNames[0];
     const sheet = workbook.Sheets[name];
     if (!sheet) return null;
+    const sheetStyleData = stylesBySheet ? stylesBySheet.get(name) : null;
 
     const ref = sheet['!ref'];
     if (!ref) return { name, totalRows: 0, visibleRows: 0, colCount: 0, startCol: 0, colWidths: [], totalWidthPx: 44, rows: [] };
@@ -201,9 +221,15 @@ function XlsxFastPreview({ bytes, onReady, onFallback }) {
           const chars = measureDisplayChars(text);
           if (chars > autoMaxChars[ci]) autoMaxChars[ci] = chars;
         }
+        const style =
+          resolveSheetCellStyle(sheetStyleData, r, c, addr) ||
+          resolveSheetJsFallbackStyle(cell);
+        const runs = sheetStyleData ? sheetStyleData.cellRichRuns.get(addr) || null : null;
         cells.push({
           key,
           text,
+          runs,
+          style,
           isNum: cell && cell.t === 'n',
           rowSpan: span ? span.rowSpan : 1,
           colSpan,
@@ -234,7 +260,7 @@ function XlsxFastPreview({ bytes, onReady, onFallback }) {
 
     const totalWidthPx = 44 + colWidths.reduce((sum, w) => sum + w, 0);
     return { name, totalRows, visibleRows, colCount, visibleCols, colWidths, totalWidthPx, rows };
-  }, [workbook, activeSheet, rowLimit]);
+  }, [workbook, stylesBySheet, activeSheet, rowLimit]);
 
   if (!workbook || !sheetData) return null;
 
@@ -292,8 +318,15 @@ function XlsxFastPreview({ bytes, onReady, onFallback }) {
                       rowSpan={cell.rowSpan > 1 ? cell.rowSpan : undefined}
                       colSpan={cell.colSpan > 1 ? cell.colSpan : undefined}
                       className={cell.isNum ? 'dshoo-xlsx-num' : undefined}
+                      style={cell.style || undefined}
                     >
-                      {cell.text}
+                      {cell.runs
+                        ? cell.runs.map((run, idx) => (
+                            <span key={idx} style={run.style || undefined}>
+                              {run.text}
+                            </span>
+                          ))
+                        : cell.text}
                     </td>
                   ))}
                 </tr>
