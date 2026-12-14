@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// dsh-onlyoffice — see LICENSE and THIRD_PARTY_NOTICES.md.
+// dsh-fast-office — see LICENSE and THIRD_PARTY_NOTICES.md.
 
 /**
  * Host-half build step.
@@ -29,4 +29,4 @@ if (!copied.includes('index.js')) {
   throw new Error(`host/index.js is missing (found: ${copied.join(', ') || 'nothing'})`)
 }
 await copyFile(resolve(from, 'index.js'), resolve(to, 'index.js'))
-console.log(`[dsh-onlyoffice] host half copied -> lib/ (${copied.sort().join(', ')})`)
+console.log(`[dsh-fast-office] host half copied -> lib/ (${copied.sort().join(', ')})`)

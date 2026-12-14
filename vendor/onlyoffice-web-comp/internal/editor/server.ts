@@ -40,6 +40,116 @@ import {
 import type { EditorLogCategory, EditorLogLevel } from "./logger";
 
 /**
+ * @description 后台预转换缓存：预览文档时提前在 x2t worker 中转换为 Editor.bin，
+ * 点击「编辑文档」时直接命中缓存（或复用进行中的 Promise），消除等待。
+ */
+type PreconvertedBin = {
+  output: Uint8Array;
+  media: { [key: string]: Uint8Array };
+  themes: { [key: string]: Uint8Array };
+};
+
+const PRECONVERT_CACHE_LIMIT = 3;
+const preconvertCache = new Map<string, Promise<PreconvertedBin>>();
+
+function fingerprintBuffer(buffer: ArrayBuffer, ext: string): string {
+  const bytes = new Uint8Array(buffer);
+  const len = bytes.byteLength;
+  let h1 = 2166136261 >>> 0;
+  let h2 = 2166136261 >>> 0;
+  const sample = (start: number, count: number) => {
+    const end = Math.min(len, start + count);
+    for (let i = start; i < end; i++) {
+      h1 ^= bytes[i];
+      h1 = Math.imul(h1, 16777619) >>> 0;
+      h2 = ((h2 << 5) - h2 + bytes[i]) >>> 0;
+    }
+  };
+  sample(0, 4096);
+  if (len > 8192) sample((len >>> 1) - 2048, 4096);
+  if (len > 4096) sample(Math.max(0, len - 4096), 4096);
+  return `${ext}:${len}:${h1.toString(36)}:${h2.toString(36)}`;
+}
+
+function clonePreconvertedBin(entry: PreconvertedBin): PreconvertedBin {
+  const media: { [key: string]: Uint8Array } = {};
+  for (const [k, v] of Object.entries(entry.media)) {
+    media[k] = v.slice(0);
+  }
+  const themes: { [key: string]: Uint8Array } = {};
+  for (const [k, v] of Object.entries(entry.themes)) {
+    themes[k] = v.slice(0);
+  }
+  return {
+    output: entry.output.slice(0),
+    media,
+    themes,
+  };
+}
+
+export function preconvertDocumentBuffer(
+  buffer: ArrayBuffer,
+  fileType: string,
+): Promise<PreconvertedBin> | null {
+  const ext = getFileExt(fileType);
+  if (!/^(docx|xlsx|pptx)$/i.test(ext)) return null;
+  if (!buffer || buffer.byteLength === 0 || buffer.byteLength > 25 * 1024 * 1024) {
+    return null;
+  }
+  // Skip pptx files with unsupported emf/svg/webp that need canvas rasterization.
+  if (ext === "pptx") {
+    const entries = readZipEntries(buffer);
+    if (
+      entries &&
+      entries.some(
+        (entry) =>
+          !entry.name.endsWith("/") &&
+          /^ppt\/media\/[^/]+\.(emf|svg|webp)$/i.test(entry.name),
+      )
+    ) {
+      return null;
+    }
+  }
+  const key = fingerprintBuffer(buffer, ext);
+  const existing = preconvertCache.get(key);
+  if (existing) return existing;
+
+  const { formatFrom, formatTo } = getX2tConvertFormats(ext);
+  const pending = converter
+    .convert({
+      data: buffer,
+      fileFrom: "doc." + ext,
+      fileTo: "Editor.bin",
+      formatFrom,
+      formatTo,
+    })
+    .then((result) => {
+      if (!result.output?.byteLength) {
+        throw new Error(`Preconvert produced empty Editor.bin for ${ext}`);
+      }
+      return {
+        output: result.output,
+        media: result.media ?? {},
+        themes: result.themes ?? {},
+      };
+    })
+    .catch((err) => {
+      if (preconvertCache.get(key) === pending) {
+        preconvertCache.delete(key);
+      }
+      throw err;
+    });
+
+  preconvertCache.set(key, pending);
+  while (preconvertCache.size > PRECONVERT_CACHE_LIMIT) {
+    const oldest = preconvertCache.keys().next();
+    if (oldest.done) break;
+    preconvertCache.delete(oldest.value);
+  }
+  return pending;
+}
+
+/**
  * @description Mock OnlyOffice 协作服务，维护 Editor.bin、媒体资源和 downloadAs HTTP 管道。
  */
 
@@ -1380,6 +1490,19 @@ export class EditorServer {
   private async convertBufferToEditorBin(buffer: ArrayBuffer, fileType: string) {
     this.assertOfficeXmlSizeWithinLimit(buffer, fileType);
     buffer = await this.rewriteUnsupportedPptxImages(buffer, fileType);
+    const ext = getFileExt(fileType);
+    if (/^(docx|xlsx|pptx)$/i.test(ext)) {
+      const key = fingerprintBuffer(buffer, ext);
+      const cached = preconvertCache.get(key);
+      if (cached) {
+        try {
+          const hit = await cached;
+          return clonePreconvertedBin(hit);
+        } catch {
+          // Fall through to fresh conversion
+        }
+      }
+    }
     const { formatFrom, formatTo } = getX2tConvertFormats(fileType);
     const result = await converter.convert(
       {

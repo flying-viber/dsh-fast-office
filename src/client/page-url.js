@@ -4,9 +4,9 @@
  * DSH can be served from three different bases and this plugin's Host routes
  * must follow whichever one is in force:
  *
- *  - origin root (`http://127.0.0.1:53803/`)             → `/dsh-onlyoffice/...`
- *  - a reverse-proxy directory (`https://host/app/<id>/`) → `/app/<id>/dsh-onlyoffice/...`
- *  - the desktop shell (`dsh-app://app/`)                → `dsh-app://app/dsh-onlyoffice/...`
+ *  - origin root (`http://127.0.0.1:53803/`)             → `/dsh-fast-office/...`
+ *  - a reverse-proxy directory (`https://host/app/<id>/`) → `/app/<id>/dsh-fast-office/...`
+ *  - the desktop shell (`dsh-app://app/`)                → `dsh-app://app/dsh-fast-office/...`
  *
  * Resolving a route against `document.baseURI` keeps the request under the
  * page's own directory. Resolving it against `location.origin` (the old
@@ -18,7 +18,7 @@
  * Resolve a route relative to a page base.
  *
  * @param {string} path route path, with or without a leading slash
- * (`dsh-onlyoffice/status`); leading slashes are stripped on purpose so they
+ * (`dsh-fast-office/status`); leading slashes are stripped on purpose so they
  * cannot escape the page's directory.
  * @param {string} [baseHref] absolute page URL (typically `document.baseURI`)
  * @param {string} [fallbackOrigin] origin used when no usable base exists

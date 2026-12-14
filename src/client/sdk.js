@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// dsh-onlyoffice — see LICENSE and THIRD_PARTY_NOTICES.md.
+// dsh-fast-office — see LICENSE and THIRD_PARTY_NOTICES.md.
 
 /**
- * SDK bootstrap for the dsh-onlyoffice viewers.
+ * SDK bootstrap for the dsh-fast-office viewers.
  *
  * Responsibilities:
- * - resolve the host route prefix for `GET /dsh-onlyoffice/status`
+ * - resolve the host route prefix for `GET /dsh-fast-office/status`
  * - fetch that status once per page and register the same-origin static SDK
  *   base BEFORE any editor is created (the vendored component derives
  *   `<origin><sdkBaseUrl>/onlyoffice/<version>` from it, so the version never
@@ -17,7 +17,10 @@
  *   would interleave files
  */
 
-import { registerOnlyOfficeStaticResource } from '../../vendor/onlyoffice-web-comp/index';
+import {
+  initializeOnlyOffice,
+  registerOnlyOfficeStaticResource,
+} from '../../vendor/onlyoffice-web-comp/index';
 import { resolvePageRelative } from './page-url.js';
 
 /** Diagnostics capture console.warn, so this reaches the Host log with the next report. */
@@ -28,12 +31,16 @@ function consoleWarn(message) {
     /* ignore */
   }
 }
-import { setX2tWorkerFactory } from '../../vendor/onlyoffice-web-comp/internal/editor/x2t';
+import {
+  converter as x2tConverter,
+  setX2tWorkerFactory,
+} from '../../vendor/onlyoffice-web-comp/internal/editor/x2t';
+import { preconvertDocumentBuffer } from '../../vendor/onlyoffice-web-comp/internal/editor/server';
 import { X2T_WORKER_SOURCE } from '../../build/generated/x2t-worker-source.js';
 
-const STATUS_PATH = 'dsh-onlyoffice/status';
+const STATUS_PATH = 'dsh-fast-office/status';
 const STATUS_TIMEOUT_MS = 20000;
-const DEFAULT_SDK_BASE = '/dsh-onlyoffice/sdk';
+const DEFAULT_SDK_BASE = '/dsh-fast-office/sdk';
 const SDK_MARKER = '/onlyoffice/';
 
 /** A viewer failure with a stable `stage` so the UI can explain it. */
@@ -62,7 +69,7 @@ let sdkConfig = null;
 /**
  * Base URL of this plugin's Host routes, discovered once per page.
  *
- * DSH deployments disagree about where the Host mounts `/dsh-onlyoffice`:
+ * DSH deployments disagree about where the Host mounts `/dsh-fast-office`:
  * a space workspace may expose the page at `/app/<spaceId>/` while the plugin
  * routes stay at the origin root, and other pages use a `<base href>` that
  * really is the deployment prefix. Guessing either one produced a hard failure
@@ -75,7 +82,7 @@ let hostBase = null;
 
 /**
  * Candidate ORIGIN-level bases for the Host routes ("origin" here means
- * "everything before `/dsh-onlyoffice`"), most specific first, de-duplicated.
+ * "everything before `/dsh-fast-office`"), most specific first, de-duplicated.
  * The last candidate is always the empty string, i.e. a root-relative URL.
  *
  * @returns {string[]}
@@ -130,7 +137,7 @@ export function setHostBase(base) {
  */
 export async function probeHostBases() {
   const suffix = '/' + String(STATUS_PATH).replace(/^\/+/, '');
-  const apiSuffix = '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/web-apps/apps/api/documents/api.js';
+  const apiSuffix = '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/web-apps/apps/api/documents/api.js';
   const results = [];
   for (const base of hostBaseCandidates()) {
     const attempt = { base, status: null, api: null };
@@ -363,10 +370,202 @@ export function resetSdkCache() {
   sdkConfig = null;
 }
 
+const COMMON_PREWARM_ASSETS = [
+  'web-apps/apps/api/documents/api.js',
+  'web-apps/vendor/onlyoffice-cross-origin-bridge.js',
+  'web-apps/vendor/requirejs/require.js',
+  'web-apps/vendor/xregexp/xregexp-all-min.js',
+  'web-apps/vendor/socketio/socket.io.min.js',
+  'sdkjs/common/AllFonts.js',
+  'sdkjs/common/libfont/engine/fonts.js',
+  'sdkjs/common/libfont/engine/fonts.wasm',
+  'sdkjs/common/Charts/ChartStyles.js',
+  'sdkjs/common/Images/cursors/svg.json',
+  'web-apps/apps/common/main/resources/alphabetletters/alphabetletters.json',
+  'web-apps/apps/common/main/resources/alphabetletters/qwertyletters.json',
+  'plugins.json',
+  'themes.json',
+];
+
+const CORE_PREWARM_FONTS = [
+  'fonts/022',
+  'fonts/024',
+  'fonts/025',
+  'fonts/026',
+  'fonts/060',
+  'fonts/061',
+  'fonts/062',
+  'fonts/063',
+  'fonts/038',
+  'fonts/039',
+  'fonts/040',
+  'fonts/041',
+  'fonts/081',
+];
+
+const PREWARM_ASSETS_BY_KIND = {
+  docx: [
+    ...COMMON_PREWARM_ASSETS,
+    'sdkjs/word/sdk-all-min.js',
+    'sdkjs/word/sdk-all.js',
+    'web-apps/apps/documenteditor/main/app.js',
+    'web-apps/apps/documenteditor/main/resources/css/app.css',
+    'web-apps/apps/documenteditor/main/locale/zh.json',
+    ...CORE_PREWARM_FONTS,
+  ],
+  xlsx: [
+    ...COMMON_PREWARM_ASSETS,
+    'sdkjs/cell/sdk-all-min.js',
+    'sdkjs/cell/sdk-all.js',
+    'web-apps/apps/spreadsheeteditor/main/app.js',
+    'web-apps/apps/spreadsheeteditor/main/resources/css/app.css',
+    'web-apps/apps/spreadsheeteditor/main/locale/zh.json',
+    'web-apps/apps/spreadsheeteditor/main/resources/formula-lang/zh.json',
+    'web-apps/apps/spreadsheeteditor/main/resources/formula-lang/zh_desc.json',
+    ...CORE_PREWARM_FONTS,
+  ],
+  pptx: [
+    ...COMMON_PREWARM_ASSETS,
+    'sdkjs/slide/sdk-all-min.js',
+    'sdkjs/slide/sdk-all.js',
+    'web-apps/apps/presentationeditor/main/app.js',
+    'web-apps/apps/presentationeditor/main/resources/css/app.css',
+    'web-apps/apps/presentationeditor/main/locale/zh.json',
+    'sdkjs/slide/themes/themes.js',
+    ...CORE_PREWARM_FONTS,
+  ],
+};
+
+const prewarmedUrls = new Set();
+
+/**
+ * Parallel background warm-up while the user views the instant preview:
+ * 1. Resolves host status & loads DocsAPI (`api.js`).
+ * 2. Boots the x2t Web Worker and streams+compiles `x2t.wasm` in the background.
+ * 3. Pre-converts the currently viewed document to `Editor.bin` (cached by hash)
+ *    so clicking "Edit" skips x2t conversion completely (0 ms).
+ * 4. Pre-fetches editor JS/CSS/WASM/font assets in parallel batches of 6.
+ */
+export function prewarmSdkForKind(ctx, kind, options = {}) {
+  const assets = PREWARM_ASSETS_BY_KIND[kind];
+  if (!assets || typeof fetch !== 'function') return () => {};
+
+  let cancelled = false;
+  const { bytes, fileName } = options || {};
+
+  const startTimer = setTimeout(() => {
+    if (cancelled) return;
+    const run = async () => {
+      try {
+        const config = await ensureSdkReady(ctx);
+        if (cancelled || !config || !config.sdkRoot) return;
+
+        // 1. Load api.js so window.DocsAPI is ready before Edit is clicked.
+        void initializeOnlyOffice().catch(() => {});
+
+        // 2. Boot x2t worker & compile x2t.wasm in background, then preconvert
+        //    the currently viewed document so Editor.bin is ready instantaneously.
+        //    X2tConverter serializes worker conversions internally, so this
+        //    never blocks mounting the editor iframe when Edit is clicked.
+        const workerWarm = x2tConverter.prewarm().then(() => {
+          if (cancelled || !bytes || !bytes.byteLength) return;
+          const extMatch = /\.([A-Za-z0-9]{1,8})$/.exec(String(fileName || ''));
+          const ext = extMatch ? extMatch[1].toLowerCase() : kind;
+          if (!/^(docx|xlsx|pptx)$/.test(ext)) return;
+          return preconvertDocumentBuffer(bytes, ext);
+        }).catch(() => {});
+
+        // 3. Warm HTTP cache in parallel batches (6 concurrent requests) instead
+        //    of sequentially, yielding immediately if the user enters edit mode.
+        const pending = assets
+          .map((rel) => `${config.sdkRoot}/${rel}`)
+          .filter((url) => !prewarmedUrls.has(url));
+
+        const CONCURRENCY = 6;
+        let cursor = 0;
+        const workerLoop = async () => {
+          while (!cancelled && cursor < pending.length) {
+            const url = pending[cursor++];
+            if (prewarmedUrls.has(url)) continue;
+            prewarmedUrls.add(url);
+            try {
+              const res = await fetch(url, { credentials: 'same-origin' });
+              if (res && res.ok) {
+                // Drain body so the browser commits the entry to HTTP disk cache.
+                await res.arrayBuffer();
+              } else {
+                prewarmedUrls.delete(url);
+              }
+            } catch {
+              prewarmedUrls.delete(url);
+            }
+          }
+        };
+
+        await Promise.all([
+          workerWarm,
+          ...Array.from({ length: Math.min(CONCURRENCY, pending.length) }, () => workerLoop()),
+        ]);
+      } catch {
+        /* prewarming is purely best-effort */
+      }
+    };
+
+    void run();
+  }, 120);
+
+  return () => {
+    cancelled = true;
+    clearTimeout(startTimer);
+  };
+}
+
+/**
+ * Low-priority page-load engine warmup: once the DSH app finishes booting,
+ * resolve `/status`, load `api.js`, and boot/compile `x2t.wasm` in the
+ * background Web Worker so the very first document open never pays cold-start
+ * WASM download/compilation latency.
+ */
+export function prewarmEngineIdle(ctx) {
+  if (typeof window === 'undefined' || typeof Worker === 'undefined' || typeof fetch !== 'function') {
+    return () => {};
+  }
+
+  let cancelled = false;
+  let idleHandle = null;
+
+  const timer = setTimeout(() => {
+    if (cancelled) return;
+    const run = async () => {
+      try {
+        const config = await ensureSdkReady(ctx);
+        if (cancelled || !config || !config.sdkRoot) return;
+        void initializeOnlyOffice().catch(() => {});
+        void x2tConverter.prewarm().catch(() => {});
+      } catch {
+        /* best-effort idle warmup */
+      }
+    };
+    if (typeof requestIdleCallback === 'function') {
+      idleHandle = requestIdleCallback(() => void run(), { timeout: 5000 });
+    } else {
+      void run();
+    }
+  }, 1500);
+
+  return () => {
+    cancelled = true;
+    clearTimeout(timer);
+    if (idleHandle !== null && typeof cancelIdleCallback === 'function') {
+      cancelIdleCallback(idleHandle);
+    }
+  };
+}
+
 /**
  * Write edited document bytes back to the workspace file the viewer opened.
  *
- * The Host route (`POST /dsh-onlyoffice/save`) validates the path against the
+ * The Host route (`POST /dsh-fast-office/save`) validates the path against the
  * session workspace, refuses unknown extensions and stale baselines, and
  * replaces the file atomically. Errors carry the Host's machine code so the UI
  * can distinguish a conflict (reload first) from a generic failure.
@@ -381,7 +580,7 @@ export async function saveDocumentFile(ctx, request) {
     throw new OfficeViewError('save', 'the document has no workspace path to save to', 'missing sessionId/path');
   }
 
-  const url = new URL(resolveHostUrl(ctx, 'dsh-onlyoffice/save'));
+  const url = new URL(resolveHostUrl(ctx, 'dsh-fast-office/save'));
   url.searchParams.set('sessionId', sessionId);
   url.searchParams.set('path', path);
   if (cwd) url.searchParams.set('cwd', cwd);
@@ -442,13 +641,37 @@ function decodeVersionHeader(raw) {
  * @param {{ sessionId: string, path: string, cwd?: string, signal?: AbortSignal }} request
  * @returns {Promise<{ bytes: ArrayBuffer, version?: string }>}
  */
+export async function readPptxManifest(ctx, request) {
+  const { sessionId, path, cwd, signal } = request || {};
+  if (!sessionId || !path) return null;
+  const url = new URL(resolveHostUrl(ctx, 'dsh-fast-office/pptx-manifest'));
+  url.searchParams.set('sessionId', sessionId);
+  url.searchParams.set('path', path);
+  if (cwd) url.searchParams.set('cwd', cwd);
+  const response = await fetch(url.href, { credentials: 'same-origin', signal });
+  if (!response.ok) return null;
+  const payload = await response.json();
+  if (!payload || payload.ok !== true || !payload.files) return null;
+  return payload;
+}
+
+export function pptxEntryUrl(ctx, { sessionId, path, cwd, entry, mtimeMs }) {
+  const url = new URL(resolveHostUrl(ctx, 'dsh-fast-office/pptx-entry'));
+  url.searchParams.set('sessionId', sessionId);
+  url.searchParams.set('path', path);
+  if (cwd) url.searchParams.set('cwd', cwd);
+  url.searchParams.set('entry', entry);
+  if (mtimeMs) url.searchParams.set('v', String(Math.trunc(mtimeMs)));
+  return url.href;
+}
+
 export async function readDocumentFile(ctx, request) {
   const { sessionId, path, cwd, signal } = request || {};
   if (!sessionId || !path) {
     throw new OfficeViewError('read', 'the document has no workspace path to read', 'missing sessionId/path');
   }
 
-  const url = new URL(resolveHostUrl(ctx, 'dsh-onlyoffice/read'));
+  const url = new URL(resolveHostUrl(ctx, 'dsh-fast-office/read'));
   url.searchParams.set('sessionId', sessionId);
   url.searchParams.set('path', path);
   if (cwd) url.searchParams.set('cwd', cwd);
@@ -558,7 +781,7 @@ export function withConversionLock(task, waitTimeoutMs = CONVERSION_WAIT_TIMEOUT
   const run = Promise.race([ready, stalled]).then((state) => {
     if (state === 'stalled') {
       console.warn(
-        '[dsh-onlyoffice] the document conversion queue did not drain in time; running this conversion without the serialization guarantee',
+        '[dsh-fast-office] the document conversion queue did not drain in time; running this conversion without the serialization guarantee',
       );
     }
     return task();

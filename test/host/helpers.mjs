@@ -162,7 +162,7 @@ export function makeFetch(handler) {
 }
 
 /** Create a temp scratch directory, removed when the test finishes. */
-export async function makeTempDir(testContext, prefix = 'dsh-onlyoffice-test-') {
+export async function makeTempDir(testContext, prefix = 'dsh-fast-office-test-') {
   const dir = await mkdtemp(join(tmpdir(), prefix))
   // The plugin appends diagnostics asynchronously (`.requests.log`), so the
   // directory can gain a file while cleanup runs: retry instead of failing.

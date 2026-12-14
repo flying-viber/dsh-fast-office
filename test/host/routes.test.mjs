@@ -21,7 +21,7 @@ import {
 } from './helpers.mjs'
 
 const VERSION = '9.4.0-develop'
-const SDK_JS = '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/web-apps/apps/api/documents/api.js'
+const SDK_JS = '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/web-apps/apps/api/documents/api.js'
 
 /**
  * Mount the plugin on a fake ctx with an isolated cache dir.
@@ -42,13 +42,13 @@ async function mount(t, options = {}) {
     fetch: fetchImpl,
     ...options.config,
   })
-  const route = fake.routes.find((candidate) => candidate.path === '/dsh-onlyoffice')
-  assert.ok(route, 'the /dsh-onlyoffice prefix route must be registered')
+  const route = fake.routes.find((candidate) => candidate.path === '/dsh-fast-office')
+  assert.ok(route, 'the /dsh-fast-office prefix route must be registered')
   return { ...fake, route, cacheDir, fetchImpl, scratch }
 }
 
 function getStatus(app) {
-  return invoke(app.route, { url: '/dsh-onlyoffice/status' })
+  return invoke(app.route, { url: '/dsh-fast-office/status' })
 }
 
 test('exports the documented plugin face', () => {
@@ -60,14 +60,14 @@ test('registers exactly one prefix route plus owned effects', async (t) => {
   const app = await mount(t)
   assert.equal(app.routes.length, 1)
   assert.equal(app.routes[0].kind, 'prefix')
-  assert.equal(app.routes[0].path, '/dsh-onlyoffice')
+  assert.equal(app.routes[0].path, '/dsh-fast-office')
   assert.equal(typeof app.routes[0].handler, 'function')
 
   const labels = app.effects.map((effect) => effect.label).sort()
-  assert.deepEqual(labels, ['@dake6767/dsh-onlyoffice: cache directory', '@dake6767/dsh-onlyoffice: routes'])
+  assert.deepEqual(labels, ['dsh-fast-office: cache directory', 'dsh-fast-office: routes'])
 
   // The routing effect's disposer must unregister the route on unload.
-  const routesEffect = app.effects.find((effect) => effect.label === '@dake6767/dsh-onlyoffice: routes')
+  const routesEffect = app.effects.find((effect) => effect.label === 'dsh-fast-office: routes')
   assert.ok(routesEffect, 'routes effect must exist')
   assert.equal(typeof routesEffect.dispose, 'function')
   routesEffect.dispose()
@@ -89,20 +89,24 @@ test('status returns exactly the documented shape', async (t) => {
 
   const json = res.json()
   assert.deepEqual(Object.keys(json).sort(), [
-    'autoSave', 'bytes', 'cacheDir', 'cacheable', 'files', 'lastError', 'ok',
-    'pluginVersion', 'saveEnabled', 'sdkBaseUrl', 'upstreamBase', 'upstreams', 'version',
+    'autoSave', 'bytes', 'cacheDir', 'cacheable', 'drawioAvailable', 'drawioBaseUrl',
+    'features', 'files', 'lastError', 'ok', 'pluginVersion', 'saveEnabled', 'sdkBaseUrl',
+    'upstreamBase', 'upstreams', 'version',
   ])
   // The plugin version is read from the package manifest: assert its shape here
   // and keep the rest of the payload exact.
-  const { pluginVersion, ...rest } = json
+  const { pluginVersion, drawioAvailable, ...rest } = json
   assert.equal(typeof pluginVersion, 'string')
   assert.ok(pluginVersion.length > 0, 'the plugin version must be reported')
+  assert.equal(typeof drawioAvailable, 'boolean')
   assert.deepEqual(rest, {
     ok: true,
     autoSave: false,
     saveEnabled: true,
     version: VERSION,
-    sdkBaseUrl: '/dsh-onlyoffice/sdk',
+    sdkBaseUrl: '/dsh-fast-office/sdk',
+    drawioBaseUrl: '/dsh-fast-office/drawio',
+    features: { office: true, markdown: true, drawio: true, pdf: true },
     cacheDir: app.cacheDir,
     upstreamBase: 'http://upstream.test/packages',
     upstreams: ['http://upstream.test/packages'],
@@ -132,7 +136,7 @@ test('cache miss fetches upstream, streams exact bytes and caches them atomicall
     fetchImpl.calls[0].url,
     'http://upstream.test/packages/onlyoffice/9.4.0-develop/web-apps/apps/api/documents/api.js',
   )
-  assert.equal(fetchImpl.calls[0].init.headers['user-agent'], '@dake6767/dsh-onlyoffice/0.1')
+  assert.equal(fetchImpl.calls[0].init.headers['user-agent'], 'dsh-fast-office/0.1')
   assert.equal(typeof fetchImpl.calls[0].init.signal.aborted, 'boolean')
 
   const cacheFile = join(app.cacheDir, VERSION, 'web-apps/apps/api/documents/api.js')
@@ -178,7 +182,7 @@ test('nested asset paths map to nested cache paths', async (t) => {
   const app = await mount(t, { fetch: fetchImpl })
 
   const res = await invoke(app.route, {
-    url: '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/sdkjs/word/sdk-all.js',
+    url: '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/sdkjs/word/sdk-all.js',
   })
   assert.equal(res.statusCode, 200)
   assert.equal(res.getHeader('content-type'), 'text/javascript')
@@ -186,7 +190,7 @@ test('nested asset paths map to nested cache paths', async (t) => {
   assert.deepEqual(await listFiles(app.cacheDir), [join(VERSION, 'sdkjs', 'word', 'sdk-all.js')])
 
   const wasm = await invoke(app.route, {
-    url: '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/x2t/x2t.wasm',
+    url: '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/x2t/x2t.wasm',
   })
   assert.equal(wasm.statusCode, 200)
   assert.equal(wasm.getHeader('content-type'), 'application/wasm')
@@ -218,7 +222,7 @@ test('a definitive 404 is remembered briefly, a transient failure is not', async
   // A TRANSIENT failure (network) must not be remembered: the next attempt
   // reaches the upstream again and succeeds. A different asset is used, so the
   // remembered 404 above cannot mask this.
-  const otherAsset = '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/web-apps/apps/documenteditor/main/app.js'
+  const otherAsset = '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/web-apps/apps/documenteditor/main/app.js'
   mode = 'network'
   const transient = await invoke(app.route, { url: otherAsset })
   assert.equal(transient.statusCode, 502)
@@ -293,10 +297,10 @@ test('traversal and unsafe asset paths are rejected before any fetch', async (t)
   // normalization BEFORE the handler runs, leaving a path that simply names no
   // asset. Traversal is impossible through this route; assert it never fetches.
   const normalized = [
-    '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/%2e%2e/secret.js',
-    '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/%2E%2E/secret.js',
-    '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/a/%2e%2e/%2e%2e/etc/passwd',
-    '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/../etc/passwd',
+    '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/%2e%2e/secret.js',
+    '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/%2E%2E/secret.js',
+    '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/a/%2e%2e/%2e%2e/etc/passwd',
+    '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/../etc/passwd',
   ]
   for (const url of normalized) {
     const res = await invoke(app.route, { url })
@@ -308,10 +312,10 @@ test('traversal and unsafe asset paths are rejected before any fetch', async (t)
   // the helper's own validation. (A doubled slash is no longer in this list:
   // the route collapses it, which the presentation editor depends on.)
   const unsafe = [
-    '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/a%2Fb.js',
-    '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/a%5Cb.js',
-    '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/a%00b.js',
-    '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/C%3A/evil.js',
+    '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/a%2Fb.js',
+    '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/a%5Cb.js',
+    '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/a%00b.js',
+    '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/C%3A/evil.js',
   ]
   for (const url of unsafe) {
     const res = await invoke(app.route, { url })
@@ -325,7 +329,7 @@ test('traversal and unsafe asset paths are rejected before any fetch', async (t)
 test('requests for a different SDK version are refused', async (t) => {
   const fetchImpl = makeFetch(() => ({ status: 200, body: Buffer.from('never') }))
   const app = await mount(t, { fetch: fetchImpl })
-  const res = await invoke(app.route, { url: '/dsh-onlyoffice/sdk/onlyoffice/8.2.0/sdkjs/word/sdk-all.js' })
+  const res = await invoke(app.route, { url: '/dsh-fast-office/sdk/onlyoffice/8.2.0/sdkjs/word/sdk-all.js' })
   assert.equal(res.statusCode, 404)
   assert.equal(res.json().error.code, 'version-mismatch')
   assert.equal(fetchImpl.calls.length, 0)
@@ -342,7 +346,7 @@ test('configured version and upstream base drive both status and fetches', async
   assert.equal(status.version, '9.5.0-test')
   assert.equal(status.upstreamBase, 'https://mirror.test/packages')
 
-  const res = await invoke(app.route, { url: '/dsh-onlyoffice/sdk/onlyoffice/9.5.0-test/x2t/x2t.js' })
+  const res = await invoke(app.route, { url: '/dsh-fast-office/sdk/onlyoffice/9.5.0-test/x2t/x2t.js' })
   assert.equal(res.statusCode, 200)
   assert.equal(fetchImpl.calls[0].url, 'https://mirror.test/packages/onlyoffice/9.5.0-test/x2t/x2t.js')
   assert.ok(await isDirectory(join(app.cacheDir, '9.5.0-test')))
@@ -351,19 +355,19 @@ test('configured version and upstream base drive both status and fetches', async
 test('unknown routes are 404 and non-GET methods are 405', async (t) => {
   const app = await mount(t)
 
-  for (const url of ['/dsh-onlyoffice/', '/dsh-onlyoffice/nope', '/dsh-onlyoffice/sdk', '/dsh-onlyoffice/statuses']) {
+  for (const url of ['/dsh-fast-office/', '/dsh-fast-office/nope', '/dsh-fast-office/sdk', '/dsh-fast-office/statuses']) {
     const res = await invoke(app.route, { url })
     assert.equal(res.statusCode, 404, url)
     assert.equal(res.json().error.code, 'not-found', url)
   }
 
-  for (const url of ['/dsh-onlyoffice/status', SDK_JS]) {
+  for (const url of ['/dsh-fast-office/status', SDK_JS]) {
     const res = await invoke(app.route, { url, method: 'POST' })
     assert.equal(res.statusCode, 405, url)
     assert.equal(res.getHeader('allow'), 'GET, HEAD')
     assert.equal(res.json().error.code, 'method-error')
   }
-  const put = await invoke(app.route, { url: '/dsh-onlyoffice/status', method: 'PUT' })
+  const put = await invoke(app.route, { url: '/dsh-fast-office/status', method: 'PUT' })
   assert.equal(put.statusCode, 405)
 })
 
@@ -371,7 +375,7 @@ test('the connection fence rejects unfenced requests before anything else', asyn
   const fetchImpl = makeFetch(() => ({ status: 200, body: Buffer.from('never') }))
   const app = await mount(t, { fetch: fetchImpl, rejection: { code: 'unauthenticated' } })
 
-  for (const url of ['/dsh-onlyoffice/status', SDK_JS]) {
+  for (const url of ['/dsh-fast-office/status', SDK_JS]) {
     const res = await invoke(app.route, { url })
     assert.equal(res.statusCode, 403)
     assert.equal(res.text, 'forbidden')
@@ -392,7 +396,7 @@ test('status counts every cached file and its bytes', async (t) => {
   })
   const app = await mount(t, { fetch: fetchImpl })
   for (const [relative, size] of assets) {
-    const res = await invoke(app.route, { url: `/dsh-onlyoffice/sdk/onlyoffice/${VERSION}/${relative}` })
+    const res = await invoke(app.route, { url: `/dsh-fast-office/sdk/onlyoffice/${VERSION}/${relative}` })
     assert.equal(res.statusCode, 200, relative)
     assert.equal(res.body.length, size)
   }
@@ -414,7 +418,7 @@ test('HEAD requests carry headers and no body', async (t) => {
   assert.equal(headAsset.getHeader('content-length'), String(payload.length))
   assert.equal(headAsset.body.length, 0)
 
-  const headStatus = await invoke(app.route, { url: '/dsh-onlyoffice/status', method: 'HEAD' })
+  const headStatus = await invoke(app.route, { url: '/dsh-fast-office/status', method: 'HEAD' })
   assert.equal(headStatus.statusCode, 200)
   assert.ok(Number(headStatus.getHeader('content-length')) > 0)
   assert.equal(headStatus.body.length, 0)
@@ -441,7 +445,7 @@ test('fetched file bytes are the exact upstream bytes (no text coercion)', async
   for (let i = 0; i < payload.length; i += 1) payload[i] = i % 256
   const fetchImpl = makeFetch(() => ({ status: 200, body: payload }))
   const app = await mount(t, { fetch: fetchImpl })
-  const res = await invoke(app.route, { url: '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/fonts/font-no-ext' })
+  const res = await invoke(app.route, { url: '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/fonts/font-no-ext' })
   assert.equal(res.statusCode, 200)
   assert.equal(res.getHeader('content-type'), 'application/octet-stream')
   assert.equal(res.getHeader('content-length'), '4096')
@@ -495,7 +499,7 @@ test('a network error on one mirror fails over to the next', async (t) => {
   assert.equal((await getStatus(app)).json().lastError, null, 'a recovered mirror must clear lastError')
   assert.ok(
     app.logs.some((log) => String(log.args[0]).includes(`mirror fail ${MIRROR_A}`) && String(log.args[0]).includes('-> next')),
-    'a failed mirror must be logged with the [dsh-onlyoffice] prefix and "-> next"',
+    'a failed mirror must be logged with the [dsh-fast-office] prefix and "-> next"',
   )
 })
 
@@ -574,7 +578,7 @@ test('status reports the full ordered mirror list', async (t) => {
 test('browser diagnostics land in the rotating request log', async (t) => {
   const app = await mount(t)
   const posted = await invoke(app.route, {
-    url: '/dsh-onlyoffice/diagnostic',
+    url: '/dsh-fast-office/diagnostic',
     method: 'POST',
     body: JSON.stringify({ text: '[iframe-error] boom' }),
   })
@@ -590,7 +594,7 @@ test('browser diagnostics land in the rotating request log', async (t) => {
   })
   assert.match(await readFile(logFile, 'utf8'), /client \[iframe-error\] boom/)
 
-  const wrongMethod = await invoke(app.route, { url: '/dsh-onlyoffice/diagnostic', method: 'GET' })
+  const wrongMethod = await invoke(app.route, { url: '/dsh-fast-office/diagnostic', method: 'GET' })
   assert.equal(wrongMethod.statusCode, 405, 'only POST reports diagnostics')
 
   // Cache statistics ignore the dotfile log.
@@ -602,7 +606,7 @@ test('a duplicated slash in an SDK path is normalized, not rejected', async (t) 
   const payload = Buffer.from('theme bytes')
   const app = await mount(t, { fetch: makeFetch(() => ({ status: 200, body: payload })) })
   const res = await invoke(app.route, {
-    url: '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/sdkjs/slide/themes//themes.js',
+    url: '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/sdkjs/slide/themes//themes.js',
   })
   assert.equal(res.statusCode, 200, 'double slashes are collapsed')
   assert.deepEqual(res.body, payload)

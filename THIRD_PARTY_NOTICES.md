@@ -1,6 +1,6 @@
 # Third-party notices and license situation
 
-Package: `@dake6767/dsh-onlyoffice`.
+Package: `dsh-fast-office` (derived from `@dake6767/dsh-onlyoffice`).
 
 This file records what this plugin embeds, what it only downloads at runtime, and
 which upstream terms apply. It is a factual inventory, not legal advice.
@@ -9,11 +9,13 @@ which upstream terms apply. It is a factual inventory, not legal advice.
 
 | Component | Where | License status |
 |---|---|---|
-| First-party Host/Client code (`host/**`, `src/client/**`, `build/**`) | this repo | **no LICENSE declared yet** — add one before distributing |
+| First-party Host/Client code (`host/**`, `src/client/**`, `build/**`) | this repo | **AGPL-3.0-only** (see `LICENSE`; derived from `@dake6767/dsh-onlyoffice`) |
 | Vendored `onlyoffice-web-comp` component source | `vendor/onlyoffice-web-comp/**` (patched, see `vendor/PATCHES.md`) | **AGPL-3.0** (upstream repo `electroluxcode/onlyoffice-web-comp`, `LICENSE` + GitHub license metadata) |
 | Vendored brotli decoder (inside the component, `internal/vendor/brotli-dec`) | `vendor/onlyoffice-web-comp/internal/vendor/brotli-dec/**` | **Apache-2.0** (Copyright 2013 Google Inc., per-file headers) |
-| Build output `lib/client.js` | this repo | a combined work that includes the AGPL-3.0 component above |
-| OnlyOffice static SDK assets (`web-apps/`, `sdkjs/`, `fonts/`, `x2t/`, `x2t-fonts/`, `plugins.json`, `themes.json`) | **NOT bundled** — fetched at runtime by `GET /dsh-onlyoffice/sdk/...` and cached under `~/.dsh/onlyoffice-sdk` | see “OnlyOffice assets” below |
+| Bundled offline Draw.io webapp (`sdk/drawio/**`) | `sdk/drawio/**` (pre-compressed `.gz`) | **Apache-2.0** (`jgraph/drawio` / `draw.io AG`, JGraph Holdings Ltd) |
+| Bundled `marked`, `docx-preview`, `xlsx`, `jszip` (compiled into `lib/client.js`) | `lib/client.js` | MIT / Apache-2.0 |
+| Build output `lib/client.js` | this repo | a combined work licensed under **AGPL-3.0-only** |
+| Trimmed offline OnlyOffice static SDK (`sdk/9.4.0-develop/**`) | `sdk/9.4.0-develop/**` (pre-compressed `.gz`) | see “OnlyOffice assets” below |
 
 OnlyOffice, the OnlyOffice logo and document-format names are trademarks of
 Ascensio System SIA. This plugin is not affiliated with or endorsed by

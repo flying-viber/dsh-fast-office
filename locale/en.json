@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "OnlyOffice Documents",
-    "description": "Open docx / xlsx / pptx in an embedded OnlyOffice editor in the sidebar (client-side static SDK, no Document Server)."
+    "title": "Fast OnlyOffice Documents",
+    "description": "Sub-second preview for Word / Excel / PPT with on-demand OnlyOffice editing, bundled offline SDK, and auto-save."
   }
 }

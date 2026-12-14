@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// dsh-onlyoffice — see LICENSE and THIRD_PARTY_NOTICES.md.
+// dsh-fast-office — see LICENSE and THIRD_PARTY_NOTICES.md.
 
 /**
  * Debounced auto-save.
@@ -11,7 +11,7 @@
  */
 
 /** Default idle delay before an automatic save. */
-export const AUTOSAVE_DELAY_MS = 1800
+export const AUTOSAVE_DELAY_MS = 1500
 
 /**
  * @param {{

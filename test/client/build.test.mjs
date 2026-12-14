@@ -22,19 +22,29 @@ import vm from 'node:vm';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const BUNDLE_PATH = join(ROOT, 'lib', 'client.js');
-const CLIENT_ID = '@dake6767/dsh-onlyoffice';
+const CLIENT_ID = 'dsh-fast-office';
 const MAX_BUNDLE_BYTES = 3 * 1024 * 1024;
 
-const EXPECTED_NATIVE_EXTS = [
+const EXPECTED_NATIVE_BINARY_EXTS = [
   'docx', 'doc', 'odt', 'rtf',
   'xlsx', 'xls', 'ods', 'csv',
   'pptx', 'ppt', 'odp',
+  'pdf',
+];
+
+const EXPECTED_NATIVE_EXTS = [
+  ...EXPECTED_NATIVE_BINARY_EXTS,
+  'md', 'markdown',
+  'drawio', 'dio',
 ];
 
 const EXPECTED_VIEWERS = {
   docx: ['docx', 'doc', 'odt', 'rtf'],
   xlsx: ['xlsx', 'xls', 'ods', 'csv'],
   pptx: ['pptx', 'ppt', 'odp'],
+  markdown: ['md', 'markdown'],
+  drawio: ['drawio', 'dio'],
+  pdf: ['pdf'],
 };
 
 function readBundle() {
@@ -49,7 +59,7 @@ test('lib/client.js parses as a CommonJS script (node --check)', () => {
 
 // ── 2. wrapper / externals / inlined worker ─────────────────────────────────
 
-test('bundle declares exactly one module-loader registration for dsh-onlyoffice', async () => {
+test('bundle declares exactly one module-loader registration for dsh-fast-office', async () => {
   const bundle = await readBundle();
 
   const loads = bundle.match(/__ModuleLoader__\.load\s*\(/g) || [];
@@ -57,7 +67,7 @@ test('bundle declares exactly one module-loader registration for dsh-onlyoffice'
 
   assert.match(
     bundle,
-    /^window\.__ModuleLoader__\.load\(\{\s*id:\s*"@dake6767\/dsh-onlyoffice",\s*factory:\s*\(require\)\s*=>\s*\{/,
+    /^window\.__ModuleLoader__\.load\(\{\s*id:\s*"dsh-fast-office",\s*factory:\s*\(require\)\s*=>\s*\{/,
     'bundle must start with the expected banner',
   );
   assert.ok(
@@ -308,17 +318,20 @@ test('apply registers the three viewers on ctx.betterSidebar', async () => {
   };
 
   exports.apply(ctx);
-  assert.equal(registered.length, 3, 'expected three file viewers');
+  assert.equal(registered.length, 6, 'expected six file viewers');
 
   const byKind = new Map(registered.map((descriptor) => [descriptor.id, descriptor]));
   assert.deepEqual([...byKind.keys()].sort(), [
-    'dsh-onlyoffice:docx',
-    'dsh-onlyoffice:pptx',
-    'dsh-onlyoffice:xlsx',
+    'dsh-fast-office:docx',
+    'dsh-fast-office:drawio',
+    'dsh-fast-office:markdown',
+    'dsh-fast-office:pdf',
+    'dsh-fast-office:pptx',
+    'dsh-fast-office:xlsx',
   ]);
 
   for (const [kind, exts] of Object.entries(EXPECTED_VIEWERS)) {
-    const descriptor = byKind.get(`dsh-onlyoffice:${kind}`);
+    const descriptor = byKind.get(`dsh-fast-office:${kind}`);
     assert.ok(descriptor, `missing viewer for ${kind}`);
     assert.deepEqual([...descriptor.exts], exts, `wrong exts for ${kind}`);
     assert.equal(descriptor.fetchStrategy, 'mediaUrl');
@@ -382,11 +395,11 @@ test('apply registers the DSH-native document preview implementation and body', 
 
   assert.equal(definitions.length, 1, 'expected one document preview implementation');
   const definition = definitions[0];
-  assert.equal(definition.id, 'dsh-onlyoffice:document');
+  assert.equal(definition.id, 'dsh-fast-office:document');
   assert.equal(definition.priority, 'extension');
   assert.equal(definition.loading, 'renderer', 'the renderer owns loading in the built-in preview');
   assert.deepEqual([...definition.extensions].sort(), [...EXPECTED_NATIVE_EXTS].sort());
-  assert.deepEqual([...definition.binaryExtensions].sort(), [...definition.extensions].sort());
+  assert.deepEqual([...definition.binaryExtensions].sort(), [...EXPECTED_NATIVE_BINARY_EXTS].sort());
   assert.equal(typeof definition.title, 'function');
   assert.ok(definition.title().length > 0);
 
@@ -471,13 +484,20 @@ test('apply picks up a betterSidebar service that appears after activation', asy
   };
 
   const deadline = Date.now() + 3000;
-  while (registered.length < 3 && Date.now() < deadline) {
+  while (registered.length < 6 && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  assert.equal(registered.length, 3, 'the waiter must register once the service appears');
+  assert.equal(registered.length, 6, 'the waiter must register once the service appears');
   assert.deepEqual(
     registered.map((descriptor) => descriptor.id).sort(),
-    ['dsh-onlyoffice:docx', 'dsh-onlyoffice:pptx', 'dsh-onlyoffice:xlsx'],
+    [
+      'dsh-fast-office:docx',
+      'dsh-fast-office:drawio',
+      'dsh-fast-office:markdown',
+      'dsh-fast-office:pdf',
+      'dsh-fast-office:pptx',
+      'dsh-fast-office:xlsx',
+    ],
   );
 
   for (const dispose of disposers) dispose();

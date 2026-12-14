@@ -1,8 +1,8 @@
 {
-  "name": "@dake6767/dsh-onlyoffice",
-  "version": "0.1.9",
+  "name": "dsh-fast-office",
+  "version": "1.0.0",
   "private": false,
-  "description": "DSH web plugin: open .docx/.xlsx/.pptx from the sidebar file manager in an embedded OnlyOffice editor (static SDK, no Document Server).",
+  "description": "DSH web plugin: all-in-one fast offline office suite for Word, Excel, PPT, Markdown, Draw.io, and PDF with sub-second preview, on-demand editing, and auto-save.",
   "type": "module",
   "main": "./lib/index.js",
   "exports": {
@@ -15,11 +15,13 @@
   },
   "files": [
     "lib/",
+    "sdk/",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
     "LICENSE",
     "README.md",
+    "README.zh.md",
     "THIRD_PARTY_NOTICES.md",
     "vendor/PATCHES.md",
     "vendor/onlyoffice-web-comp/",
@@ -39,24 +41,34 @@
     }
   },
   "scripts": {
-    "build": "node build/build-client.mjs && node build/build-host.mjs",
-    "build:client": "node build/build-client.mjs",
+    "build": "node build/build-client.mjs --minify && node build/build-host.mjs",
+    "build:client": "node build/build-client.mjs --minify",
+    "pack:sdk": "node build/pack-sdk.mjs",
+    "pack:drawio": "node build/pack-drawio.mjs",
     "test": "node --test \"test/**/*.test.mjs\"",
     "build:host": "node build/build-host.mjs",
     "test:host": "node --test \"test/host/*.test.mjs\"",
     "test:client": "node --test \"test/client/*.test.mjs\""
   },
   "devDependencies": {
-    "esbuild": "^0.25.0"
+    "docx-preview": "^0.4.1",
+    "esbuild": "^0.25.0",
+    "jszip": "^3.10.2",
+    "marked": "^18.4.1",
+    "xlsx": "^0.18.5"
   },
   "license": "AGPL-3.0-only",
   "keywords": [
     "dsh-plugin",
     "deepseek-harness",
     "onlyoffice",
+    "office",
     "docx",
     "xlsx",
-    "pptx"
+    "pptx",
+    "markdown",
+    "drawio",
+    "pdf"
   ],
   "engines": {
     "node": ">=20"
@@ -66,10 +78,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/dake6767/dsh-onlyoffice.git"
+    "url": "git+https://github.com/flying-viber/dsh-fast-office.git"
   },
-  "homepage": "https://github.com/dake6767/dsh-onlyoffice#readme",
+  "homepage": "https://github.com/flying-viber/dsh-fast-office#readme",
   "bugs": {
-    "url": "https://github.com/dake6767/dsh-onlyoffice/issues"
+    "url": "https://github.com/flying-viber/dsh-fast-office/issues"
   }
 }

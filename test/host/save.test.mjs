@@ -12,7 +12,7 @@ import { basename, join } from 'node:path'
 import { apply } from '../../host/index.js'
 import { createFakeContext, invoke, makeTempDir } from './helpers.mjs'
 
-const SAVE_URL = '/dsh-onlyoffice/save'
+const SAVE_URL = '/dsh-fast-office/save'
 
 /**
  * Mount the plugin and prepare a workspace with one document.
@@ -30,8 +30,8 @@ async function mountWorkspace(t) {
   const cacheDir = join(scratch, 'cache')
   const fake = createFakeContext()
   apply(fake.ctx, { cacheDir, upstreamFallbacks: [], fetch: async () => new Response(Buffer.alloc(0)) })
-  const route = fake.routes.find((candidate) => candidate.path === '/dsh-onlyoffice')
-  assert.ok(route, 'the /dsh-onlyoffice prefix route must be registered')
+  const route = fake.routes.find((candidate) => candidate.path === '/dsh-fast-office')
+  assert.ok(route, 'the /dsh-fast-office prefix route must be registered')
   return { route, workspace, docs, docPath, original, scratch }
 }
 
@@ -148,18 +148,66 @@ test('reads document bytes for the renderer loading mode', async (t) => {
   const app = await mountWorkspace(t)
   current = app
   const readUrl = (extra = {}) =>
-    `/dsh-onlyoffice/read?${new URLSearchParams({ sessionId: 'session-1', path: 'docs/report.docx', cwd: app.workspace, ...extra })}`
+    `/dsh-fast-office/read?${new URLSearchParams({ sessionId: 'session-1', path: 'docs/report.docx', cwd: app.workspace, ...extra })}`
 
   const ok = await invoke(routeOf(), { url: readUrl() })
   assert.equal(ok.statusCode, 200)
   assert.deepEqual(ok.body, app.original, 'the read returns the file bytes')
 
   const outside = await invoke(routeOf(), {
-    url: `/dsh-onlyoffice/read?${new URLSearchParams({ sessionId: 'session-1', path: '../outside.docx', cwd: app.workspace })}`,
+    url: `/dsh-fast-office/read?${new URLSearchParams({ sessionId: 'session-1', path: '../outside.docx', cwd: app.workspace })}`,
   })
   assert.equal(outside.statusCode, 403)
 
   const wrongMethod = await invoke(routeOf(), { url: readUrl(), method: 'POST', body: Buffer.from('x') })
   assert.equal(wrongMethod.statusCode, 405)
+  current = null
+})
+
+test('supports Markdown, Draw.io save/read, inline PDF read, and Markdown relative image assets', async (t) => {
+  const app = await mountWorkspace(t)
+  current = app
+
+  const mdPath = join(app.docs, 'readme.md')
+  await writeFile(mdPath, '# Hello\n')
+  const mdSave = await invoke(routeOf(), {
+    url: `${SAVE_URL}?${new URLSearchParams({ sessionId: 'session-1', path: 'docs/readme.md', cwd: app.workspace })}`,
+    method: 'POST',
+    body: Buffer.from('# Updated\n'),
+  })
+  assert.equal(mdSave.statusCode, 200)
+  assert.equal(await readFile(mdPath, 'utf8'), '# Updated\n')
+
+  const drawioPath = join(app.docs, 'arch.drawio')
+  await writeFile(drawioPath, '<mxfile/>')
+  const drawioSave = await invoke(routeOf(), {
+    url: `${SAVE_URL}?${new URLSearchParams({ sessionId: 'session-1', path: 'docs/arch.drawio', cwd: app.workspace })}`,
+    method: 'POST',
+    body: Buffer.from('<mxfile><diagram/></mxfile>'),
+  })
+  assert.equal(drawioSave.statusCode, 200)
+  assert.equal(await readFile(drawioPath, 'utf8'), '<mxfile><diagram/></mxfile>')
+
+  const pdfPath = join(app.docs, 'spec.pdf')
+  await writeFile(pdfPath, '%PDF-1.4\n')
+  const pdfRead = await invoke(routeOf(), {
+    url: `/dsh-fast-office/read?${new URLSearchParams({ sessionId: 'session-1', path: 'docs/spec.pdf', cwd: app.workspace, inline: '1' })}`,
+  })
+  assert.equal(pdfRead.statusCode, 200)
+  assert.equal(pdfRead.getHeader('content-type'), 'application/pdf')
+  assert.equal(pdfRead.getHeader('content-disposition'), 'inline')
+
+  const imgPath = join(app.docs, 'logo.png')
+  await writeFile(imgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+  const assetOk = await invoke(routeOf(), {
+    url: `/dsh-fast-office/asset?${new URLSearchParams({ sessionId: 'session-1', basePath: 'docs/readme.md', rel: './logo.png', cwd: app.workspace })}`,
+  })
+  assert.equal(assetOk.statusCode, 200)
+  assert.equal(assetOk.getHeader('content-type'), 'image/png')
+
+  const assetEscape = await invoke(routeOf(), {
+    url: `/dsh-fast-office/asset?${new URLSearchParams({ sessionId: 'session-1', basePath: 'docs/readme.md', rel: '../../outside.png', cwd: app.workspace })}`,
+  })
+  assert.equal(assetEscape.statusCode, 403)
   current = null
 })

@@ -115,10 +115,10 @@ test('a failing conversion is reported back as an error message', async () => {
         formatTo: 0,
         staticResource: {
           x2t: {
-            root: 'http://127.0.0.1:53803/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/x2t',
+            root: 'http://127.0.0.1:53803/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/x2t',
             script:
-              'http://127.0.0.1:53803/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/x2t/x2t.js',
-            wasm: 'http://127.0.0.1:53803/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/x2t/x2t.wasm',
+              'http://127.0.0.1:53803/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/x2t/x2t.js',
+            wasm: 'http://127.0.0.1:53803/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/x2t/x2t.wasm',
           },
         },
       },

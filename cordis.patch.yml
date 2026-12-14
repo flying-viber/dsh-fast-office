@@ -1,4 +1,10 @@
 - insert:
-    - id: onlyoffice
-      name: '@dake6767/dsh-onlyoffice'
-      config: {}
+    - id: fast-office
+      name: 'dsh-fast-office'
+      config:
+        autoSave: true
+        features:
+          office: true
+          markdown: true
+          drawio: true
+          pdf: true

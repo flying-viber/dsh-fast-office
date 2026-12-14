@@ -35,9 +35,9 @@ import {
 import { listFiles, makeTempDir, waitFor } from './helpers.mjs'
 
 test('documented constants match the brief', () => {
-  assert.equal(PLUGIN_NAME, '@dake6767/dsh-onlyoffice')
-  assert.equal(SDK_BASE_URL, '/dsh-onlyoffice/sdk')
-  assert.equal(SDK_PATH_PREFIX, '/dsh-onlyoffice/sdk/onlyoffice/')
+  assert.equal(PLUGIN_NAME, 'dsh-fast-office')
+  assert.equal(SDK_BASE_URL, '/dsh-fast-office/sdk')
+  assert.equal(SDK_PATH_PREFIX, '/dsh-fast-office/sdk/onlyoffice/')
   assert.equal(DEFAULT_VERSION, '9.4.0-develop')
   assert.equal(DEFAULT_UPSTREAM_BASE, 'https://onlyoffice-web-comp.vercel.app/packages')
   assert.deepEqual(DEFAULT_UPSTREAM_BASES, [
@@ -47,7 +47,7 @@ test('documented constants match the brief', () => {
   ])
   assert.equal(DEFAULT_UPSTREAM_BASE, DEFAULT_UPSTREAM_BASES[0])
   assert.equal(CACHE_CONTROL, 'public, max-age=31536000, immutable')
-  assert.equal(DEFAULT_CACHE_DIR, join(homedir(), '.dsh', 'onlyoffice-sdk'))
+  assert.equal(DEFAULT_CACHE_DIR, join(homedir(), '.dsh', 'fast-office-sdk'))
 })
 
 test('expandHome handles ~, ~/paths and ordinary values', () => {
@@ -63,9 +63,9 @@ test('expandHome handles ~, ~/paths and ordinary values', () => {
 })
 
 test('resolveCacheDir honours DSH_HOME, config and home defaults', () => {
-  assert.equal(resolveCacheDir(undefined, {}, '/home/t'), '/home/t/.dsh/onlyoffice-sdk')
-  assert.equal(resolveCacheDir(undefined, { DSH_HOME: '/var/dsh' }, '/home/t'), '/var/dsh/onlyoffice-sdk')
-  assert.equal(resolveCacheDir(undefined, { DSH_HOME: '~/dsh' }, '/home/t'), '/home/t/dsh/onlyoffice-sdk')
+  assert.equal(resolveCacheDir(undefined, {}, '/home/t'), '/home/t/.dsh/fast-office-sdk')
+  assert.equal(resolveCacheDir(undefined, { DSH_HOME: '/var/dsh' }, '/home/t'), '/var/dsh/fast-office-sdk')
+  assert.equal(resolveCacheDir(undefined, { DSH_HOME: '~/dsh' }, '/home/t'), '/home/t/dsh/fast-office-sdk')
   assert.equal(resolveCacheDir('/explicit/cache', { DSH_HOME: '/var/dsh' }, '/home/t'), '/explicit/cache')
   assert.equal(resolveCacheDir('~/cache', {}, '/home/t'), '/home/t/cache')
   const relative = resolveCacheDir('relative-cache', {}, '/home/t')
@@ -101,7 +101,7 @@ test('resolveConfig falls back to defaults for invalid/missing values', () => {
     version: DEFAULT_VERSION,
     upstreamBase: DEFAULT_UPSTREAM_BASE,
     upstreams: DEFAULT_UPSTREAM_BASES,
-    cacheDir: '/home/t/.dsh/onlyoffice-sdk',
+    cacheDir: '/home/t/.dsh/fast-office-sdk',
     sharedCacheDir: null,
     warnings: [],
   })
@@ -130,7 +130,7 @@ test('resolveConfig falls back to defaults for invalid/missing values', () => {
   assert.equal(invalid.version, DEFAULT_VERSION)
   assert.equal(invalid.upstreamBase, DEFAULT_UPSTREAM_BASE)
   assert.deepEqual(invalid.upstreams, DEFAULT_UPSTREAM_BASES)
-  assert.equal(invalid.cacheDir, '/var/dsh/onlyoffice-sdk')
+  assert.equal(invalid.cacheDir, '/var/dsh/fast-office-sdk')
   assert.equal(invalid.warnings.length, 2)
 })
 
@@ -183,20 +183,20 @@ test('normalizeUpstreamList and the strict normalizer', () => {
 })
 
 test('parseSdkPath maps the documented SDK URL shape', () => {
-  const parsed = parseSdkPath('/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/sdkjs/word/sdk-all.js')
+  const parsed = parseSdkPath('/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/sdkjs/word/sdk-all.js')
   assert.deepEqual(parsed, {
     ok: true,
     version: '9.4.0-develop',
     segments: ['sdkjs', 'word', 'sdk-all.js'],
   })
 
-  const nested = parseSdkPath('/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/web-apps/apps/api/documents/api.js')
+  const nested = parseSdkPath('/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/web-apps/apps/api/documents/api.js')
   assert.equal(nested.ok, true)
   if (nested.ok) assert.equal(nested.segments.join('/'), 'web-apps/apps/api/documents/api.js')
 })
 
 test('parseSdkPath decodes percent-encoded segments', () => {
-  const parsed = parseSdkPath('/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/fonts/Open%20Sans.ttf')
+  const parsed = parseSdkPath('/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/fonts/Open%20Sans.ttf')
   assert.deepEqual(parsed, {
     ok: true,
     version: '9.4.0-develop',
@@ -206,18 +206,18 @@ test('parseSdkPath decodes percent-encoded segments', () => {
 
 test('parseSdkPath rejects traversal and unsafe segments with 400', () => {
   const unsafe = [
-    '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/%2e%2e/secret.js',
-    '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/%2E%2E/secret.js',
-    '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/a/%2e%2e/%2e%2e/secret.js',
-    '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/../secret.js',
-    '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/./sdk-all.js',
-    '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/a//b.js',
-    '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/a%2Fb.js',
-    '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/a%5Cb.js',
-    '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/a%00b.js',
-    '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/C%3A/evil.js',
-    '/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/%zz/bad.js',
-    '/dsh-onlyoffice/sdk/onlyoffice/%2e%2e/sdk-all.js',
+    '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/%2e%2e/secret.js',
+    '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/%2E%2E/secret.js',
+    '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/a/%2e%2e/%2e%2e/secret.js',
+    '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/../secret.js',
+    '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/./sdk-all.js',
+    '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/a//b.js',
+    '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/a%2Fb.js',
+    '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/a%5Cb.js',
+    '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/a%00b.js',
+    '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/C%3A/evil.js',
+    '/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/%zz/bad.js',
+    '/dsh-fast-office/sdk/onlyoffice/%2e%2e/sdk-all.js',
   ]
   for (const pathname of unsafe) {
     const parsed = parseSdkPath(pathname)
@@ -231,22 +231,22 @@ test('parseSdkPath rejects traversal and unsafe segments with 400', () => {
 })
 
 test('parseSdkPath reports missing assets and foreign paths', () => {
-  const missingRest = parseSdkPath('/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop')
+  const missingRest = parseSdkPath('/dsh-fast-office/sdk/onlyoffice/9.4.0-develop')
   assert.equal(missingRest.ok, false)
   if (missingRest.ok !== true) assert.equal(missingRest.status, 404)
 
-  const trailingSlash = parseSdkPath('/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/')
+  const trailingSlash = parseSdkPath('/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/')
   assert.equal(trailingSlash.ok, false)
   if (trailingSlash.ok !== true) assert.equal(trailingSlash.status, 400)
 
-  const foreign = parseSdkPath('/dsh-onlyoffice/status')
+  const foreign = parseSdkPath('/dsh-fast-office/status')
   assert.equal(foreign.ok, false)
   if (foreign.ok !== true) {
     assert.equal(foreign.status, 404)
     assert.equal(foreign.code, 'not-found')
   }
 
-  const tooLong = parseSdkPath(`/dsh-onlyoffice/sdk/onlyoffice/9.4.0-develop/${'a'.repeat(5000)}.js`)
+  const tooLong = parseSdkPath(`/dsh-fast-office/sdk/onlyoffice/9.4.0-develop/${'a'.repeat(5000)}.js`)
   assert.equal(tooLong.ok, false)
   if (tooLong.ok !== true) assert.equal(tooLong.status, 400)
 })
@@ -350,9 +350,9 @@ test('describeCache eventually sees atomically renamed files', async (t) => {
   assert.deepEqual(await describeCache(dir), { files: 1, bytes: 7 })
 })
 
-test('DSH_ONLYOFFICE_CACHE_DIR lets a multi-user host share one cache', async () => {
+test('DSH_FAST_OFFICE_CACHE_DIR lets a multi-user host share one cache', async () => {
   const shared = '/var/lib/dsh-phalanx/data/onlyoffice-sdk'
-  assert.equal(resolveCacheDir(undefined, { DSH_ONLYOFFICE_CACHE_DIR: shared }, '/home/u'), shared)
+  assert.equal(resolveCacheDir(undefined, { DSH_FAST_OFFICE_CACHE_DIR: shared }, '/home/u'), shared)
   // explicit plugin config still wins over the environment
-  assert.equal(resolveCacheDir('/tmp/plugin-cache', { DSH_ONLYOFFICE_CACHE_DIR: shared }, '/home/u'), '/tmp/plugin-cache')
+  assert.equal(resolveCacheDir('/tmp/plugin-cache', { DSH_FAST_OFFICE_CACHE_DIR: shared }, '/home/u'), '/tmp/plugin-cache')
 })

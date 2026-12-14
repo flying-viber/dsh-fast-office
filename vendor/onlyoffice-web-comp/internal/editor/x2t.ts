@@ -54,6 +54,8 @@ function createX2tWorker(): Worker {
 export class X2tConverter {
   private worker: Worker | null = null;
   private initPromise: Promise<void> | null = null;
+  private prewarmPromise: Promise<void> | null = null;
+  private convertQueue: Promise<unknown> = Promise.resolve();
   private messageId = 0;
   private pendingMessages = new Map<number, PendingMessage>();
   private resourceKey = "";
@@ -274,7 +276,40 @@ export class X2tConverter {
       formatFrom,
       formatTo,
     });
-    return this.sendMessage<X2tConvertResult>("convert", payload);
+    const run = this.convertQueue
+      .catch(() => undefined)
+      .then(() => this.sendMessage<X2tConvertResult>("convert", payload));
+    this.convertQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /**
+   * @description 预热 x2t worker（后台加载并流式编译 x2t.wasm），不阻塞主线程。
+   */
+  public async prewarm(logger?: EditorLogger): Promise<void> {
+    if (logger) {
+      this.logger = logger;
+    }
+    const staticResource = this.getWorkerStaticResource();
+    const resourceKey = JSON.stringify(staticResource.x2t);
+    if (this.worker && this.resourceKey && this.resourceKey !== resourceKey) {
+      this.terminate(logger);
+    }
+    this.resourceKey = resourceKey;
+    if (this.prewarmPromise) {
+      return this.prewarmPromise;
+    }
+    this.prewarmPromise = (async () => {
+      await this.init(logger);
+      await this.sendMessage("warmup", { staticResource });
+    })().catch((err) => {
+      this.prewarmPromise = null;
+      throw err;
+    });
+    return this.prewarmPromise;
   }
 
   /**
@@ -293,6 +328,7 @@ export class X2tConverter {
       this.worker.terminate();
       this.worker = null;
       this.initPromise = null;
+      this.prewarmPromise = null;
       this.logRaw("log", "worker terminated", [
         "[X2tConverter] Worker terminated",
       ]);

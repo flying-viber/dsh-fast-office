@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// dsh-onlyoffice — see LICENSE and THIRD_PARTY_NOTICES.md.
+// dsh-fast-office — see LICENSE and THIRD_PARTY_NOTICES.md.
 
 /**
  * Run one registration as a context effect (auto-disposed on plugin unload /
@@ -14,13 +14,13 @@ export function registerEffect(ctx, factory, label) {
       return;
     }
   } catch (error) {
-    console.warn(`[dsh-onlyoffice] ${label} failed`, error);
+    console.warn(`[dsh-fast-office] ${label} failed`, error);
     return;
   }
 
   try {
     factory();
   } catch (error) {
-    console.warn(`[dsh-onlyoffice] ${label} failed`, error);
+    console.warn(`[dsh-fast-office] ${label} failed`, error);
   }
 }

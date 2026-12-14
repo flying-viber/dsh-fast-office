@@ -18,6 +18,7 @@ export const ONLYOFFICE_EVENT_KEYS = {
   DOCUMENT_READY: "documentReady",
   LOADING_CHANGE: "loadingChange",
   ONSAVE: "onSave",
+  EDITOR_ERROR: "editorError",
   OFFICE_XML_SIZE_LIMIT_EXCEEDED: "officeXmlSizeLimitExceeded",
 } as const;
 

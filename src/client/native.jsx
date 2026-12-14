@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// dsh-onlyoffice — see LICENSE and THIRD_PARTY_NOTICES.md.
+// dsh-fast-office — see LICENSE and THIRD_PARTY_NOTICES.md.
 
 /**
  * DSH-native document-preview integration.
@@ -23,16 +23,18 @@
 
 import { createElement } from 'react';
 import { OfficeView } from './office-view.jsx';
+import { MarkdownView } from './markdown-view.jsx';
+import { DrawioView } from './drawio-view.jsx';
+import { PdfView } from './pdf-view.jsx';
 import { readDocumentFile } from './sdk.js';
 import { t } from './i18n.js';
 import { registerEffect } from './effect.js';
 
 /** Implementation id; also the keyed document-slot key. */
-export const NATIVE_DOCUMENT_ID = 'dsh-onlyoffice:document';
+export const NATIVE_DOCUMENT_ID = 'dsh-fast-office:document';
 
-/** Every suffix this implementation claims (declared binary, so the preview
- *  never offers its plain-text fallback for them). */
-export const NATIVE_EXTENSIONS = Object.freeze([
+/** Binary extensions (prevent DSH plain-text fallback). */
+export const NATIVE_BINARY_EXTENSIONS = Object.freeze([
   'docx',
   'doc',
   'odt',
@@ -44,9 +46,19 @@ export const NATIVE_EXTENSIONS = Object.freeze([
   'pptx',
   'ppt',
   'odp',
+  'pdf',
 ]);
 
-/** Extension → vendored editor macro (`FILE_TYPE`). */
+/** Every suffix this all-in-one suite claims. */
+export const NATIVE_EXTENSIONS = Object.freeze([
+  ...NATIVE_BINARY_EXTENSIONS,
+  'md',
+  'markdown',
+  'drawio',
+  'dio',
+]);
+
+/** Extension → viewer kind. */
 const EXT_TO_KIND = Object.freeze({
   docx: 'docx',
   doc: 'docx',
@@ -59,6 +71,11 @@ const EXT_TO_KIND = Object.freeze({
   pptx: 'pptx',
   ppt: 'pptx',
   odp: 'pptx',
+  md: 'markdown',
+  markdown: 'markdown',
+  drawio: 'drawio',
+  dio: 'drawio',
+  pdf: 'pdf',
 });
 
 function extensionOf(name) {
@@ -151,6 +168,7 @@ export function NativeDocumentBody(props) {
   const content = props ? props.content : undefined;
   const owner = content && content.kind === 'renderer' ? content : undefined;
   const pluginCtx = props ? props.ctx : undefined;
+  const explicitCwd = props && typeof props.cwd === 'string' && props.cwd ? props.cwd : undefined;
 
   // `loading: 'renderer'`: the preview hands us a revision and completion
   // callbacks; the bytes come from this plugin's Host read route, and reporting
@@ -165,22 +183,33 @@ export function NativeDocumentBody(props) {
           readDocumentFile(pluginCtx, {
             sessionId: parsedAddress.sessionId,
             path: filePath,
+            cwd: explicitCwd,
             signal,
           }),
       }
     : undefined;
 
-  return createElement(OfficeView, {
+  const commonProps = {
     ctx: pluginCtx,
-    kind,
-    // `path` is what the editor shows; `sourcePath` + `sessionId` are what the
-    // save-back route writes to (path may be absolute or session-relative).
     path: filePath,
     sourcePath: filePath,
     sessionId: parsedAddress.sessionId,
+    cwd: explicitCwd,
     title: fileName || `document.${kind}`,
     renderer,
-  });
+  };
+
+  if (kind === 'markdown') {
+    return createElement(MarkdownView, commonProps);
+  }
+  if (kind === 'drawio') {
+    return createElement(DrawioView, commonProps);
+  }
+  if (kind === 'pdf') {
+    return createElement(PdfView, commonProps);
+  }
+
+  return createElement(OfficeView, Object.assign({}, commonProps, { kind }));
 }
 
 /**
@@ -207,12 +236,12 @@ export function installNativeDocumentPreview(ctx) {
       previews.register({
         id: NATIVE_DOCUMENT_ID,
         extensions: NATIVE_EXTENSIONS,
-        binaryExtensions: NATIVE_EXTENSIONS,
+        binaryExtensions: NATIVE_BINARY_EXTENSIONS,
         priority: 'extension',
         title: () => t('viewerOnlyOffice'),
         loading: 'renderer',
       }),
-    'dsh-onlyoffice: document preview implementation',
+    'dsh-fast-office: document preview implementation',
   );
 
   // Slot components receive the owner's props, not the plugin context: close
@@ -228,7 +257,7 @@ export function installNativeDocumentPreview(ctx) {
           Body,
         ),
       ),
-    'dsh-onlyoffice: document preview body',
+    'dsh-fast-office: document preview body',
   );
 
   return true;

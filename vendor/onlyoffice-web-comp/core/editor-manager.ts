@@ -509,7 +509,7 @@ export class EditorManager {
       autosave: false,
       layout: {
         header: {
-          save: false,
+          save: true,
           // Word 头部「编辑 / 审阅 / 查看」切换（PPT/Excel 无此入口）
           editMode: false,
         },
@@ -530,6 +530,7 @@ export class EditorManager {
       },
       features: {
         spellcheck: {
+          mode: false,
           change: false,
         },
       },
@@ -1518,6 +1519,12 @@ export class EditorManager {
         // for listeners; `onDownloadAs` below still serves export().
         onSave: () => {
           this.notifyUserSave();
+        },
+        onError: (event: { data?: unknown }) => {
+          onlyofficeEventbus.emit(ONLYOFFICE_EVENT_KEYS.EDITOR_ERROR, {
+            instanceId: this.instanceId,
+            error: event?.data,
+          });
         },
         onDownloadAs: () => {
           // Required so DocsAPI.downloadAs can request the current editor binary.

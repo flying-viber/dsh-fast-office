@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// dsh-onlyoffice — see LICENSE and THIRD_PARTY_NOTICES.md.
+// dsh-fast-office — see LICENSE and THIRD_PARTY_NOTICES.md.
 
 /**
  * The OnlyOffice viewer rendered inside the dsh-better-sidebar file panel.
@@ -29,10 +29,14 @@ import {
   OfficeViewError,
   ensureSdkReady,
   errorText,
+  pptxEntryUrl,
+  prewarmSdkForKind,
+  readPptxManifest,
   saveDocumentFile,
   withConversionLock,
   isAutoSaveEnabled,
 } from './sdk.js';
+import { FastPreview, supportsFastPreview } from './fast-preview.jsx';
 import { isHostDark, subscribeHostTheme } from './theme.js';
 import { t } from './i18n.js';
 import {
@@ -186,12 +190,12 @@ function disposeManager(manager, containerId) {
   try {
     manager?.destroy?.();
   } catch (error) {
-    console.warn('[dsh-onlyoffice] failed to destroy the Office editor', error);
+    console.warn('[dsh-fast-office] failed to destroy the Office editor', error);
   }
   try {
     editorManagerFactory.destroy(containerId);
   } catch (error) {
-    console.warn('[dsh-onlyoffice] failed to release the editor manager', error);
+    console.warn('[dsh-fast-office] failed to release the editor manager', error);
   }
 }
 
@@ -244,6 +248,7 @@ function waitForDocumentReady(containerId, timeoutMs, signal) {
 
     const cleanup = () => {
       onlyofficeEventbus.off(ONLYOFFICE_EVENT_KEYS.DOCUMENT_READY, handler);
+      onlyofficeEventbus.off(ONLYOFFICE_EVENT_KEYS.EDITOR_ERROR, errorHandler);
       if (timer !== null) clearTimeout(timer);
       try {
         signal?.removeEventListener?.('abort', onAbort);
@@ -264,9 +269,21 @@ function waitForDocumentReady(containerId, timeoutMs, signal) {
       finish(resolve, data);
     };
 
+    const errorHandler = (data) => {
+      if (data && data.instanceId && data.instanceId !== containerId) return;
+      const detail =
+        data && data.error !== undefined
+          ? typeof data.error === 'object'
+            ? JSON.stringify(data.error)
+            : String(data.error)
+          : 'OnlyOffice editor error';
+      finish(reject, new OfficeViewError('engine', t('errorEngine'), detail));
+    };
+
     const onAbort = () => finish(reject, new OfficeViewError('aborted', 'aborted'));
 
     onlyofficeEventbus.on(ONLYOFFICE_EVENT_KEYS.DOCUMENT_READY, handler);
+    onlyofficeEventbus.on(ONLYOFFICE_EVENT_KEYS.EDITOR_ERROR, errorHandler);
     timer = setTimeout(
       () => finish(reject, new OfficeViewError('ready', t('errorReady'))),
       timeoutMs,
@@ -339,14 +356,32 @@ export function OfficeView(props) {
   ctxRef.current = props.ctx;
 
   const [containerId] = useState(() => nextContainerId());
-  const [phase, setPhase] = useState('loading');
-  const [error, setError] = useState(null);
+  const [previewPhase, setPreviewPhase] = useState('loading');
+  const [previewError, setPreviewError] = useState(null);
+  const [editorPhase, setEditorPhase] = useState('idle');
+  const [editorError, setEditorError] = useState(null);
+  const [editorRequested, setEditorRequested] = useState(() =>
+    !supportsFastPreview(resolveFileName(title, path, kind), kind),
+  );
+  const [editorRetryToken, setEditorRetryToken] = useState(0);
   const [readOnly, setReadOnly] = useState(false);
   const [busy, setBusy] = useState('');
+  const [dirty, setDirty] = useState(false);
+  const [savedOnce, setSavedOnce] = useState(false);
   const [notice, setNotice] = useState('');
   const [reloadToken, setReloadToken] = useState(0);
   const [slowHint, setSlowHint] = useState(false);
   const [dark, setDark] = useState(() => isHostDark());
+  const [mode, setMode] = useState(() =>
+    supportsFastPreview(resolveFileName(title, path, kind), kind) ? 'preview' : 'edit',
+  );
+  const [previewBytes, setPreviewBytes] = useState(null);
+  const [pptxStream, setPptxStream] = useState(null);
+  const previewBytesRef = useRef(null);
+  const prewarmDisposeRef = useRef(null);
+  const bgBootTimerRef = useRef(null);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
   /** { version, bytes } of an external disk change awaiting the user's reload. */
   const [externalUpdate, setExternalUpdate] = useState(null);
   const externalUpdateRef = useRef(null);
@@ -356,12 +391,14 @@ export function OfficeView(props) {
   const mountedRef = useRef(true);
   const readOnlyRef = useRef(readOnly);
   const themeRef = useRef(dark);
-  const phaseRef = useRef(phase);
+  const modeRef = useRef(mode);
+  const editorPhaseRef = useRef(editorPhase);
   const noticeTimerRef = useRef(null);
 
   readOnlyRef.current = readOnly;
   themeRef.current = dark;
-  phaseRef.current = phase;
+  modeRef.current = mode;
+  editorPhaseRef.current = editorPhase;
 
   const fileName = useMemo(
     () => resolveFileName(title, path, kind),
@@ -369,6 +406,16 @@ export function OfficeView(props) {
   );
   const fileNameRef = useRef(fileName);
   fileNameRef.current = fileName;
+  const fastPreviewCapable = useMemo(
+    () => supportsFastPreview(fileName, kind),
+    [fileName, kind],
+  );
+  const targetDocKey = `${kind}\0${props.sessionId || ''}\0${props.sourcePath || path || ''}\0${mediaUrl || ''}`;
+  const lastTargetDocKeyRef = useRef(targetDocKey);
+  if (lastTargetDocKeyRef.current !== targetDocKey) {
+    lastTargetDocKeyRef.current = targetDocKey;
+    previewBytesRef.current = null;
+  }
 
   // The workspace coordinates this document came from. The built-in preview
   // supplies `sessionId` + parsed `sourcePath`; better-sidebar supplies
@@ -453,10 +500,34 @@ export function OfficeView(props) {
       mountedRef.current = false;
       clearNoticeTimer();
       autoSaverRef.current?.dispose();
+      prewarmDisposeRef.current?.();
+      prewarmDisposeRef.current = null;
+      if (bgBootTimerRef.current !== null) clearTimeout(bgBootTimerRef.current);
+      bgBootTimerRef.current = null;
       if (deferredExternalCheckRef.current !== null) clearTimeout(deferredExternalCheckRef.current);
       deferredExternalCheckRef.current = null;
     };
   }, [clearNoticeTimer]);
+
+  // Switching to a different document resets preview and background editor state.
+  useEffect(() => {
+    if (bgBootTimerRef.current !== null) {
+      clearTimeout(bgBootTimerRef.current);
+      bgBootTimerRef.current = null;
+    }
+    prewarmDisposeRef.current?.();
+    prewarmDisposeRef.current = null;
+    setPreviewBytes(null);
+    setPptxStream(null);
+    setPreviewPhase(fastPreviewCapable ? 'loading' : 'ready');
+    setPreviewError(null);
+    setEditorPhase('idle');
+    setEditorError(null);
+    setEditorRequested(!fastPreviewCapable);
+    setDirty(false);
+    setSavedOnce(false);
+    setMode(fastPreviewCapable ? 'preview' : 'edit');
+  }, [targetDocKey, fastPreviewCapable]);
 
   // Host light/dark → OnlyOffice uiTheme.
   useEffect(() => subscribeHostTheme((nextDark) => setDark(nextDark)), []);
@@ -475,8 +546,144 @@ export function OfficeView(props) {
     };
   }, [containerId]);
 
-  // Load (and reload) the document.
+  // ── Effect 1: Sub-second FastPreview loader ──────────────────────────────
   useEffect(() => {
+    if (!fastPreviewCapable) {
+      setPreviewPhase('ready');
+      setPreviewError(null);
+      return undefined;
+    }
+
+    const rendererMode = rendererRevision !== undefined;
+    // Skip re-fetching preview when our own save round-trips via the file watcher.
+    const incomingBytes = rendererMode ? null : toUint8Array(bytes);
+    const knownSaved = lastSavedBytesRef.current ?? knownSavedBytes(saveSessionId, savePath);
+    const sameAsSaved =
+      incomingBytes !== null && knownSaved !== null && sameBytes(incomingBytes, knownSaved);
+    if (
+      managerRef.current !== null &&
+      (sameAsSaved ||
+        (rendererMode &&
+          lastRenderedVersionRef.current !== undefined &&
+          isWatcherReloadExpected(saveSessionId, savePath)))
+    ) {
+      return undefined;
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+
+    const loadPreview = async () => {
+      try {
+        if (waitingForBytes) {
+          setPreviewPhase('loading');
+          return;
+        }
+        setPreviewError(null);
+
+        // Streaming PPTX preview: fetch only the ~30 KB XML manifest and let
+        // <img loading="lazy"> load slide media on demand (sub-second even for 35 MB decks).
+        if (kind === 'pptx' && !previewBytesRef.current && saveSessionId && savePath) {
+          setPreviewPhase('opening');
+          try {
+            const manifest = await readPptxManifest(ctxRef.current, {
+              sessionId: saveSessionId,
+              path: savePath,
+              cwd: saveCwd || undefined,
+              signal: controller.signal,
+            });
+            if (cancelled) return;
+            if (manifest && manifest.files) {
+              setPptxStream({
+                files: manifest.files,
+                mediaUrlFor: (entry) =>
+                  pptxEntryUrl(ctxRef.current, {
+                    sessionId: saveSessionId,
+                    path: savePath,
+                    cwd: saveCwd || undefined,
+                    entry,
+                    mtimeMs: manifest.mtimeMs,
+                  }),
+              });
+              setPreviewPhase('ready');
+              if (rendererMode && manifest.version !== undefined && manifest.version !== null) {
+                try {
+                  rendererRef.current?.loaded?.(String(manifest.version));
+                } catch {
+                  /* ignore */
+                }
+                lastRenderedVersionRef.current = String(manifest.version);
+              }
+              return;
+            }
+          } catch (streamError) {
+            if (cancelled || (streamError && streamError.name === 'AbortError')) return;
+            // Fall through to full-file download if streaming route is unavailable.
+          }
+        }
+
+        let rawBuffer = previewBytesRef.current;
+        let loadedVersion = lastRenderedVersionRef.current;
+
+        if (!rawBuffer) {
+          setPreviewPhase('opening');
+          if (rendererMode) {
+            const loaded = await rendererRef.current.load(controller.signal);
+            if (cancelled) return;
+            rawBuffer = loaded.bytes;
+            loadedVersion = loaded.version;
+          } else if (bytes) {
+            const u8 = toUint8Array(bytes);
+            rawBuffer = u8 ? u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength) : null;
+          } else {
+            const fetchedFile = await fetchOfficeFile(mediaUrl, fileNameRef.current, controller.signal);
+            if (cancelled) return;
+            rawBuffer = await fetchedFile.arrayBuffer();
+          }
+          if (cancelled) return;
+          if (!rawBuffer || rawBuffer.byteLength === 0) {
+            throw new OfficeViewError('fetch', t('errorFetch'), 'empty response body');
+          }
+          previewBytesRef.current = rawBuffer;
+        }
+
+        setPreviewBytes(rawBuffer);
+        setPreviewPhase('ready');
+        if (rendererMode && loadedVersion !== undefined) {
+          try {
+            rendererRef.current?.loaded?.(loadedVersion);
+          } catch (error) {
+            console.warn('[dsh-fast-office] could not report the rendered version', error);
+          }
+          lastRenderedVersionRef.current = loadedVersion;
+        }
+      } catch (loadError) {
+        if (cancelled || controller.signal.aborted) return;
+        const viewerError = toViewerError(loadError);
+        recordDiagnostic(
+          'viewer-error',
+          `${viewerError.stage}: ${viewerError.message}${viewerError.detail ? ` — ${viewerError.detail}` : ''} (${editorFrameInfo(containerId)})`,
+        );
+        setPreviewError({ ...viewerError, detail: diagnosticsDetail(viewerError.detail) });
+        setPreviewPhase('error');
+      }
+    };
+
+    void loadPreview();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [containerId, kind, mediaUrl, bytes, waitingForBytes, reloadToken, rendererRevision, fastPreviewCapable, saveSessionId, savePath, saveCwd]);
+
+  // ── Effect 2: OnlyOffice editor lifecycle (background pre-mount + edit mode) ──
+  // Boots silently in the hidden full-size layer as soon as FastPreview paints
+  // (so clicking "Edit" switches in <50ms when warm, or joins the in-flight
+  // boot without restarting). Never tears down on preview <-> edit toggles.
+  useEffect(() => {
+    if (!editorRequested) return undefined;
+
     // Our own write-back makes the preview watcher re-read the file. When the
     // incoming bytes are byte-identical to what we just saved, keep the live
     // editor: rebuilding it here is the visible "reload after saving" flicker.
@@ -507,9 +714,6 @@ export function OfficeView(props) {
       } catch {
         /* ignore */
       }
-      // The write could also be an EXTERNAL one that landed inside our save
-      // window. Re-check the real version shortly after: if it differs from the
-      // one this editor shows, clear the window and force a reload.
       if (deferredExternalCheckRef.current === null) {
         deferredExternalCheckRef.current = setTimeout(async () => {
           deferredExternalCheckRef.current = null;
@@ -529,7 +733,6 @@ export function OfficeView(props) {
     }
 
     if (managerRef.current !== null && (sameAsSaved || ownWatcherReload)) {
-      // Our save round-tripping through the file watcher: keep the editor.
       if (sameAsSaved) {
         lastSavedBytesRef.current = incomingBytes;
         clearWatcherReloadExpected(saveSessionId, savePath);
@@ -542,10 +745,7 @@ export function OfficeView(props) {
     let cancelled = false;
     const controller = new AbortController();
 
-    // ── External change while a live editor is mounted ──────────────────
-    // Refresh the DOCUMENT in place (`refreshFile`) instead of destroying and
-    // rebuilding the editor: the OnlyOffice chrome and layout stay put and only
-    // the content reloads. Falls back to a full rebuild on failure.
+    // External change while a live editor is mounted: offer explicit reload.
     if (
       rendererMode &&
       !forceRebuildRef.current &&
@@ -564,12 +764,9 @@ export function OfficeView(props) {
           const loaded = await rendererRef.current.load(inPlaceController.signal);
           if (inPlaceCancelled) return;
           if (loaded.version !== undefined && loaded.version === lastRenderedVersionRef.current) {
-            // Our own save round-trip: nothing to show.
             rendererRef.current?.loaded?.(loaded.version);
             return;
           }
-          // External change: never swap bytes under the user. Stop the preview
-          // from retrying (report the version) and offer an explicit reload.
           if (loaded.version !== undefined) {
             try {
               rendererRef.current?.loaded?.(loaded.version);
@@ -601,33 +798,31 @@ export function OfficeView(props) {
     managerRef.current = null;
     savedMtimeRef.current = initialMtime;
 
-    setPhase('loading');
-    setError(null);
+    setEditorPhase('loading');
+    setEditorError(null);
     setNotice('');
     setBusy('');
+    setDirty(false);
+    setSavedOnce(false);
     setSlowHint(false);
 
     const slowTimer = setTimeout(() => {
-      if (!cancelled && mountedRef.current) setSlowHint(true);
+      if (!cancelled && mountedRef.current && modeRef.current === 'edit') setSlowHint(true);
     }, SLOW_HINT_DELAY_MS);
 
-    // If the host SDK route hangs (a fetch that never settles), the pipeline
-    // would spin forever. Surface an error with retry instead; a late success
-    // still flips the view back to ready.
     const watchdogTimer = setTimeout(() => {
       if (cancelled || !mountedRef.current) return;
-      const current = phaseRef.current;
+      const current = editorPhaseRef.current;
       if (current === 'ready' || current === 'error') return;
       recordDiagnostic('viewer-timeout', editorFrameInfo(containerId));
-      setError({
+      setEditorError({
         stage: 'timeout',
         message: t('errorTimeout'),
         detail: diagnosticsDetail(`${t('errorTimeoutHint')}\n${editorFrameInfo(containerId)}`),
       });
-      setPhase('error');
+      setEditorPhase('error');
     }, LOAD_WATCHDOG_MS);
 
-    // The SDK's iframe errors never reach our catch: listen inside it too.
     const detachEditorDiagnostics = attachEditorDiagnostics(containerId, {
       onKeyDown: interceptSaveKey,
     });
@@ -635,20 +830,23 @@ export function OfficeView(props) {
     const run = async () => {
       try {
         if (waitingForBytes) {
-          // The document owner (DSH document preview) is still reading the
-          // file. Keep the loading state; this effect re-runs when bytes land.
-          setPhase('loading');
+          setEditorPhase('loading');
           return;
         }
+
         await ensureSdkReady(ctxRef.current);
         if (cancelled) return;
 
-        setPhase('opening');
+        setEditorPhase('opening');
         let file;
         let loadedVersion;
-        if (rendererMode) {
+        if (previewBytesRef.current && previewBytesRef.current.byteLength > 0) {
+          file = fileFromBytes(previewBytesRef.current, fileNameRef.current);
+          loadedVersion = lastRenderedVersionRef.current;
+        } else if (rendererMode) {
           const loaded = await rendererRef.current.load(controller.signal);
           if (cancelled) return;
+          previewBytesRef.current = loaded.bytes;
           file = fileFromBytes(loaded.bytes, fileNameRef.current);
           loadedVersion = loaded.version;
         } else if (bytes) {
@@ -658,73 +856,74 @@ export function OfficeView(props) {
         }
         if (cancelled) return;
 
-        setPhase('converting');
-        const manager = await withConversionLock(async () => {
-          const created = await OnlyOfficeManager.createWithFile(
-            {
-              containerId,
-              fileType: KIND_TO_FILE_TYPE[kind] || FILE_TYPE.DOCX,
-              defaultFileName: fileNameRef.current,
-              readOnly: readOnlyRef.current,
-              theme: themeRef.current ? OFFICE_THEME.DARK : OFFICE_THEME.WHITE,
-            },
-            file,
-          );
-          if (cancelled) {
-            disposeManager(created, containerId);
-            return null;
-          }
-          return created;
-        });
-        if (!manager || cancelled) return;
+        // Subscribe to DOCUMENT_READY BEFORE mounting the iframe so a fast
+        // editor boot can never fire before the listener is registered.
+        const readyPromise = waitForDocumentReady(
+          containerId,
+          DOCUMENT_READY_TIMEOUT_MS,
+          controller.signal,
+        );
+        readyPromise.catch(() => {});
+
+        setEditorPhase('converting');
+        const manager = await OnlyOfficeManager.createWithFile(
+          {
+            containerId,
+            fileType: KIND_TO_FILE_TYPE[kind] || FILE_TYPE.DOCX,
+            defaultFileName: fileNameRef.current,
+            readOnly: readOnlyRef.current,
+            theme: themeRef.current ? OFFICE_THEME.DARK : OFFICE_THEME.WHITE,
+          },
+          file,
+        );
+        if (cancelled) {
+          disposeManager(manager, containerId);
+          return;
+        }
+        if (!manager) return;
 
         managerRef.current = manager;
-        // The editor's Ctrl/Cmd+S blocker now delegates to this view's save.
+        setEditorPhase('rendering');
         try {
-          manager.setSaveShortcutHandler?.(() => saveRef.current());
-          // DSH patch: the debounced write-back is opt-in (host `autoSave`).
-          // Manual saves (Cmd/Ctrl+S, the editor save button) always work.
+          manager.setSaveShortcutHandler?.(() => {
+            if (modeRef.current === 'edit') saveRef.current();
+          });
           manager.setChangeHandler?.(() => {
-            if (!isAutoSaveEnabled()) return;
+            if (modeRef.current !== 'edit') return;
             if (ignoreChangesUntilRef.current > Date.now()) return;
+            if (mountedRef.current) setDirty(true);
+            if (!isAutoSaveEnabled()) return;
             autoSaverRef.current?.schedule();
           });
         } catch (error) {
-          console.warn('[dsh-onlyoffice] could not hook the editor save affordances', error);
+          console.warn('[dsh-fast-office] could not hook the editor save affordances', error);
         }
         setReadOnly(Boolean(manager.getReadOnly?.()));
 
         try {
-          await waitForDocumentReady(containerId, DOCUMENT_READY_TIMEOUT_MS, controller.signal);
+          await readyPromise;
         } catch (readyError) {
           if (cancelled || controller.signal.aborted) return;
-          // A slow-but-alive editor: the readiness event was missed, but the
-          // frame is there and the document is rendering.
           if (hasEditorFrame(containerId)) {
-            showNotice(t('errorReady'));
+            if (modeRef.current === 'edit') showNotice(t('errorReady'));
           } else {
             throw readyError;
           }
         }
         if (cancelled) return;
 
-        setPhase('ready');
+        setEditorPhase('ready');
         setSlowHint(false);
-        // Tell the preview which file version this editor shows: our own save
-        // reports the post-write version here, so a save never looks like an
-        // external change (which would reload the editor).
         if (rendererMode && loadedVersion !== undefined) {
           try {
             rendererRef.current?.loaded?.(loadedVersion);
           } catch (error) {
-            console.warn('[dsh-onlyoffice] could not report the rendered version', error);
+            console.warn('[dsh-fast-office] could not report the rendered version', error);
           }
           lastRenderedVersionRef.current = loadedVersion;
         }
       } catch (loadError) {
         if (cancelled || controller.signal.aborted) return;
-        // Release anything a partially-failed open left behind (the manager
-        // factory keeps per-container entries even when `create` throws).
         disposeManager(managerRef.current, containerId);
         managerRef.current = null;
         const viewerError = toViewerError(loadError);
@@ -732,15 +931,15 @@ export function OfficeView(props) {
           'viewer-error',
           `${viewerError.stage}: ${viewerError.message}${viewerError.detail ? ` — ${viewerError.detail}` : ''} (${editorFrameInfo(containerId)})`,
         );
-        setError({ ...viewerError, detail: diagnosticsDetail(viewerError.detail) });
-        setPhase('error');
+        setEditorError({ ...viewerError, detail: diagnosticsDetail(viewerError.detail) });
+        setEditorPhase('error');
       } finally {
         clearTimeout(slowTimer);
         clearTimeout(watchdogTimer);
       }
     };
 
-    run();
+    void run();
 
     return () => {
       cancelled = true;
@@ -749,7 +948,7 @@ export function OfficeView(props) {
       clearTimeout(watchdogTimer);
       detachEditorDiagnostics();
     };
-  }, [containerId, kind, mediaUrl, bytes, waitingForBytes, reloadToken, showNotice, initialMtime, interceptSaveKey, rendererRevision]);
+  }, [containerId, kind, mediaUrl, bytes, waitingForBytes, reloadToken, editorRetryToken, editorRequested, showNotice, initialMtime, interceptSaveKey, rendererRevision]);
 
   // Unmount: never leave an editor iframe (or its manager) behind.
   useEffect(() => {
@@ -774,10 +973,10 @@ export function OfficeView(props) {
     try {
       const pending = manager.setTheme(next);
       pending?.catch?.((themeError) => {
-        console.warn('[dsh-onlyoffice] failed to sync the editor theme', themeError);
+        console.warn('[dsh-fast-office] failed to sync the editor theme', themeError);
       });
     } catch (themeError) {
-      console.warn('[dsh-onlyoffice] failed to sync the editor theme', themeError);
+      console.warn('[dsh-fast-office] failed to sync the editor theme', themeError);
     }
   }, [dark]);
 
@@ -796,6 +995,20 @@ export function OfficeView(props) {
   }, [showNotice]);
 
   const exportDocument = useCallback(async () => {
+    if (mode === 'preview' && previewBytesRef.current) {
+      try {
+        const blob = new Blob([previewBytesRef.current], { type: mimeFor(fileNameRef.current) });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = fileNameRef.current;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } catch (exportError) {
+        if (mountedRef.current) showNotice(`${t('exportFailed')}: ${errorText(exportError)}`);
+      }
+      return;
+    }
     const manager = managerRef.current;
     if (!manager) return;
     setBusy('export');
@@ -806,7 +1019,7 @@ export function OfficeView(props) {
     } finally {
       if (mountedRef.current) setBusy('');
     }
-  }, [showNotice]);
+  }, [mode, showNotice]);
 
   /**
    * Export the edited document through the engine (Editor.bin → x2t → Office
@@ -831,9 +1044,12 @@ export function OfficeView(props) {
         mtimeMs: savedMtimeRef.current,
         bytes,
       });
+      // Keep preview bytes in sync so returning to preview immediately shows edits.
+      const freshBuffer = bytes.slice(0);
+      previewBytesRef.current = freshBuffer;
       // Remember exactly what the file now contains: the watcher's re-read is
       // recognised as our own round-trip and does not rebuild the editor.
-      const savedSnapshot = new Uint8Array(bytes.slice(0));
+      const savedSnapshot = new Uint8Array(freshBuffer.slice(0));
       lastSavedBytesRef.current = savedSnapshot;
       rememberSavedBytes(saveSessionId, savePath, savedSnapshot);
       markWatcherReloadExpected(saveSessionId, savePath);
@@ -845,13 +1061,18 @@ export function OfficeView(props) {
         try {
           rendererRef.current?.loaded?.(version);
         } catch (error) {
-          console.warn('[dsh-onlyoffice] could not report the saved version', error);
+          console.warn('[dsh-fast-office] could not report the saved version', error);
         }
       }
       if (Number.isFinite(result.mtimeMs)) savedMtimeRef.current = result.mtimeMs;
       // Our own export can emit a change event; do not let it re-schedule.
       ignoreChangesUntilRef.current = Date.now() + 800;
-      if (!silent && mountedRef.current) showNotice(t('savedNotice'));
+      if (mountedRef.current) {
+        setPreviewBytes(freshBuffer);
+        setDirty(false);
+        setSavedOnce(true);
+        if (!silent) showNotice(t('savedNotice'));
+      }
     } catch (saveError) {
       const code = saveError && saveError.detail ? String(saveError.detail) : '';
       const isConflict = code.includes('conflict');
@@ -880,6 +1101,7 @@ export function OfficeView(props) {
     // deliberate user action, not our own save round-trip.
     clearWatcherReloadExpected(saveSessionId, savePath);
     forceRebuildRef.current = true;
+    previewBytesRef.current = null;
     setExternalUpdate(null);
     setReloadToken((value) => value + 1);
   }, [saveSessionId, savePath]);
@@ -906,10 +1128,18 @@ export function OfficeView(props) {
     }
   }, [mediaUrl]);
 
-  const loading = phase === 'loading' || phase === 'opening' || phase === 'converting';
-  const failed = phase === 'error' && Boolean(error);
-  const ready = phase === 'ready';
-  const canUseEditor = ready && Boolean(managerRef.current);
+  const isPreviewMode = mode === 'preview' && fastPreviewCapable;
+  const activePhase = isPreviewMode ? previewPhase : editorPhase;
+  const activeError = isPreviewMode ? previewError : editorError;
+  const loading =
+    activePhase === 'idle' ||
+    activePhase === 'loading' ||
+    activePhase === 'opening' ||
+    activePhase === 'converting' ||
+    activePhase === 'rendering';
+  const failed = activePhase === 'error' && Boolean(activeError);
+  const ready = activePhase === 'ready';
+  const canUseEditor = !isPreviewMode && editorPhase === 'ready' && Boolean(managerRef.current);
   // The host renders its own file header; without it, keep our own title row.
   const showOwnTitle = props.toolbar !== 'host';
 
@@ -950,8 +1180,72 @@ export function OfficeView(props) {
 
   saveRef.current = requestSave;
 
+  const handlePreviewReady = useCallback(() => {
+    prewarmDisposeRef.current?.();
+    prewarmDisposeRef.current = prewarmSdkForKind(ctxRef.current, kind, {
+      bytes: previewBytesRef.current,
+      fileName: fileNameRef.current,
+    });
+    // Start booting the real OnlyOffice editor in the hidden full-size layer
+    // right after preview settles, so clicking "Edit" switches almost instantly.
+    if (bgBootTimerRef.current !== null) clearTimeout(bgBootTimerRef.current);
+    bgBootTimerRef.current = setTimeout(() => {
+      bgBootTimerRef.current = null;
+      prewarmDisposeRef.current?.();
+      prewarmDisposeRef.current = null;
+      if (mountedRef.current) setEditorRequested(true);
+    }, 250);
+  }, [kind]);
+
+  const handlePreviewFallback = useCallback(() => {
+    if (!mountedRef.current) return;
+    setEditorRequested(true);
+    setMode('edit');
+  }, []);
+
+  const enterEditMode = useCallback(() => {
+    if (bgBootTimerRef.current !== null) {
+      clearTimeout(bgBootTimerRef.current);
+      bgBootTimerRef.current = null;
+    }
+    prewarmDisposeRef.current?.();
+    prewarmDisposeRef.current = null;
+    setMode('edit');
+    setEditorRequested(true);
+    if (editorPhaseRef.current === 'error') {
+      setEditorRetryToken((v) => v + 1);
+    } else if (editorPhaseRef.current === 'ready') {
+      // Nudge the pre-mounted editor canvas to refresh at exact visible viewport size.
+      requestAnimationFrame(() => {
+        try {
+          const wrapper = document.querySelector(`[data-onlyoffice-container-id="${containerId}"]`);
+          const frame = wrapper?.querySelector('iframe');
+          frame?.contentWindow?.dispatchEvent?.(new Event('resize'));
+          frame?.contentWindow?.focus?.();
+        } catch {
+          /* ignore */
+        }
+      });
+    }
+  }, [containerId]);
+
+  const returnToPreview = useCallback(async () => {
+    if (!fastPreviewCapable) return;
+    autoSaverRef.current?.cancel();
+    if (dirtyRef.current && canSaveTarget && !readOnlyRef.current && managerRef.current && !savingRef.current) {
+      await saveToFile(true);
+    }
+    if (mountedRef.current) setMode('preview');
+  }, [fastPreviewCapable, canSaveTarget, saveToFile]);
+
   const loadingLabel =
-    phase === 'opening' ? t('openingDocument') : phase === 'converting' ? t('converting') : t('loadingEngine');
+    activePhase === 'opening'
+      ? t('openingDocument')
+      : activePhase === 'converting'
+        ? t('converting')
+        : activePhase === 'rendering'
+          ? t('rendering')
+          : t('loadingEngine');
 
   return (
     <div
@@ -966,26 +1260,74 @@ export function OfficeView(props) {
           </span>
         ) : null}
         <span className="dshoo-badge">
-          {busy === 'save' ? t('saving') : readOnly ? t('readOnly') : t('editable')}
+          {isPreviewMode
+            ? t('previewMode')
+            : busy === 'save'
+              ? t('saving')
+              : dirty
+                ? t('unsaved')
+                : savedOnce
+                  ? t('savedShort')
+                  : readOnly
+                    ? t('readOnly')
+                    : t('editable')}
         </span>
-        <span className="dshoo-hint-inline" title={t('saveHint')}>
-          {saveShortcutLabel()} {t('save')}
-        </span>
+        {!isPreviewMode ? (
+          <span className="dshoo-hint-inline" title={t('saveHint')}>
+            {saveShortcutLabel()} {t('save')}
+          </span>
+        ) : null}
         <span className="dshoo-spacer" />
+        {isPreviewMode ? (
+          <button
+            type="button"
+            className="dshoo-btn dshoo-btn-primary"
+            disabled={!ready || busy !== ''}
+            onClick={enterEditMode}
+            title={t('editDocument')}
+          >
+            {t('editDocument')}
+          </button>
+        ) : (
+          <>
+            {canSaveTarget ? (
+              <button
+                type="button"
+                className="dshoo-btn dshoo-btn-primary"
+                disabled={!canUseEditor || readOnly || busy !== ''}
+                onClick={requestSave}
+                title={`${t('saveHint')} (${saveShortcutLabel()})`}
+              >
+                {busy === 'save' ? t('saving') : t('save')}
+              </button>
+            ) : null}
+            {fastPreviewCapable ? (
+              <button
+                type="button"
+                className="dshoo-btn"
+                disabled={busy !== ''}
+                onClick={() => void returnToPreview()}
+                title={t('backToPreview')}
+              >
+                {t('backToPreview')}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="dshoo-btn"
+              aria-pressed={readOnly}
+              title={t('toggleReadOnly')}
+              disabled={!canUseEditor || busy !== ''}
+              onClick={toggleReadOnly}
+            >
+              {readOnly ? t('readOnly') : t('editable')}
+            </button>
+          </>
+        )}
         <button
           type="button"
           className="dshoo-btn"
-          aria-pressed={readOnly}
-          title={t('toggleReadOnly')}
-          disabled={!canUseEditor || busy !== ''}
-          onClick={toggleReadOnly}
-        >
-          {readOnly ? t('readOnly') : t('editable')}
-        </button>
-        <button
-          type="button"
-          className="dshoo-btn"
-          disabled={!canUseEditor || busy !== ''}
+          disabled={(!isPreviewMode && !canUseEditor) || (isPreviewMode && !previewBytes) || busy !== ''}
           onClick={exportDocument}
           title={t('export')}
         >
@@ -1012,9 +1354,23 @@ export function OfficeView(props) {
       ) : null}
 
       <div className="dshoo-stage">
+        {isPreviewMode ? (
+          <div className="dshoo-preview-layer">
+            <FastPreview
+              kind={kind}
+              bytes={previewBytes}
+              pptxStream={pptxStream}
+              onReady={handlePreviewReady}
+              onFallback={handlePreviewFallback}
+            />
+          </div>
+        ) : null}
+
         <div
-          className="onlyoffice-container dshoo-frame"
+          key={`${targetDocKey}\0${reloadToken}\0${editorRetryToken}`}
+          className={`onlyoffice-container dshoo-frame${isPreviewMode ? ' dshoo-frame-hidden' : ''}`}
           data-onlyoffice-container-id={containerId}
+          aria-hidden={isPreviewMode ? 'true' : undefined}
         >
           <div id={containerId} style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 }} />
         </div>
@@ -1032,9 +1388,9 @@ export function OfficeView(props) {
             <div className="dshoo-state-title" data-tone="error">
               {t('loadFailed')}
             </div>
-            <div className="dshoo-hint">{stageMessage(error.stage, error.message)}</div>
-            {error.detail ? <pre className="dshoo-detail">{error.detail}</pre> : null}
-            <div className="dshoo-hint">{stageHint(error.stage)}</div>
+            <div className="dshoo-hint">{stageMessage(activeError.stage, activeError.message)}</div>
+            {activeError.detail ? <pre className="dshoo-detail">{activeError.detail}</pre> : null}
+            <div className="dshoo-hint">{stageHint(activeError.stage)}</div>
             <div className="dshoo-state-actions">
               <button type="button" className="dshoo-btn" onClick={reload}>
                 {t('retry')}

@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// dsh-onlyoffice — see LICENSE and THIRD_PARTY_NOTICES.md.
+// dsh-fast-office — see LICENSE and THIRD_PARTY_NOTICES.md.
 
 /**
- * dsh-onlyoffice — Host half.
+ * dsh-fast-office — Host half.
  *
- * Registers exactly one fenced prefix route, `/dsh-onlyoffice`, that serves:
+ * Registers exactly one fenced prefix route, `/dsh-fast-office`, that serves:
  *
- *   GET /dsh-onlyoffice/status
+ *   GET /dsh-fast-office/status
  *     JSON: { ok, version, sdkBaseUrl, cacheDir, upstreamBase, upstreams,
  *             files, bytes, lastError, cacheable } — the client's single source
  *     of truth for the SDK version/base before it boots the vendored
  *     ONLYOFFICE editor. `upstreams` is the ordered failover candidate list;
  *     `upstreamBase` is its first entry (kept for older readers).
  *
- *   GET /dsh-onlyoffice/sdk/onlyoffice/<version>/<rest...>
+ *   GET /dsh-fast-office/sdk/onlyoffice/<version>/<rest...>
  *     The ONLYOFFICE static SDK, served same-origin. Cache hit → stream from
  *     disk. Cache miss → try each configured upstream mirror in order, write
  *     the first successful body atomically to the cache (`tmp` + `rename`) and
@@ -28,15 +28,26 @@
  * module): the package is installed as a linked directory outside the DSH
  * profile's `node_modules`, where no bare specifier resolves.
  */
-import { createReadStream, createWriteStream, promises as fsp, readFileSync } from 'node:fs'
+import { createReadStream, createWriteStream, existsSync, promises as fsp, readFileSync } from 'node:fs'
 import { once } from 'node:events'
-import { dirname, join } from 'node:path'
+import { dirname, extname, join, relative, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+import { brotliDecompress as brotliDecompressCallback, createBrotliDecompress, createGunzip, gzip as gzipCallback } from 'node:zlib'
 
-import { handleRead, handleSave, SAVE_ROUTE } from './save.js'
+const gzipAsync = promisify(gzipCallback)
+const brotliDecompressAsync = promisify(brotliDecompressCallback)
+const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const DEFAULT_BUNDLED_SDK_DIR = join(PACKAGE_ROOT, 'sdk')
+
+import { handleAsset, handleRead, handleSave, SAVE_ROUTE } from './save.js'
+import { handlePptxEntry, handlePptxManifest } from './pptx-stream.js'
 import {
   CACHE_CONTROL,
+  DRAWIO_BASE_URL,
+  DRAWIO_PATH_PREFIX,
   PLUGIN_NAME,
   ROUTE_PREFIX,
   SDK_BASE_URL,
@@ -57,7 +68,7 @@ export const name = PLUGIN_NAME
 /** Routes need the webserver and the request-admission fence. */
 export const inject = ['webServer', 'connection']
 
-export const LOG_PREFIX = '[dsh-onlyoffice]'
+export const LOG_PREFIX = '[dsh-fast-office]'
 
 /**
  * This plugin's own package version, reported by `/status`. Distinguishes the
@@ -107,8 +118,43 @@ export function apply(ctx, config) {
   const resolved = resolveConfig(config)
   /** @type {{ lastError: string | null }} */
   const state = { lastError: null }
+  const hasCustomFetch = config !== null && typeof config === 'object' && typeof config.fetch === 'function'
+  const bundledSdkDir =
+    config !== null && typeof config === 'object' && config.bundledSdkDir !== undefined
+      ? (typeof config.bundledSdkDir === 'string' ? resolve(config.bundledSdkDir) : null)
+      : hasCustomFetch
+        ? null
+        : existsSync(join(DEFAULT_BUNDLED_SDK_DIR, resolved.version))
+          ? DEFAULT_BUNDLED_SDK_DIR
+          : null
+  const allowUpstreamFallback =
+    config !== null && typeof config === 'object' && config.allowUpstreamFallback !== undefined
+      ? config.allowUpstreamFallback === true
+      : bundledSdkDir === null
+
+  const bundledDrawioDir =
+    config !== null && typeof config === 'object' && config.bundledDrawioDir !== undefined
+      ? (typeof config.bundledDrawioDir === 'string' ? resolve(config.bundledDrawioDir) : null)
+      : existsSync(join(DEFAULT_BUNDLED_SDK_DIR, 'drawio'))
+        ? join(DEFAULT_BUNDLED_SDK_DIR, 'drawio')
+        : null
+  const rawFeatures =
+    config !== null && typeof config === 'object' && config.features !== null && typeof config.features === 'object'
+      ? config.features
+      : {}
+  const features = {
+    office: rawFeatures.office !== false,
+    markdown: rawFeatures.markdown !== false,
+    drawio: rawFeatures.drawio !== false,
+    pdf: rawFeatures.pdf !== false,
+  }
+
   const runtime = {
     resolved,
+    bundledSdkDir,
+    bundledDrawioDir,
+    features,
+    allowUpstreamFallback,
     state,
     fetchImpl: pickFetch(config),
     timeoutMs: pickTimeout(config),
@@ -126,6 +172,8 @@ export function apply(ctx, config) {
     /** Definitive upstream 404s, cached briefly so optional SDK assets (spell
      *  dictionaries, help images) do not re-walk the mirror chain every time. */
     negative: new Map(),
+    /** Memoized raw-brotli probe for bundled `.wasm` assets (`path -> boolean`). */
+    brotliWasmProbe: new Map(),
     /** Save-back knobs (the write route is the plugin's only writer). */
     save: {
       enabled:
@@ -160,7 +208,14 @@ export function apply(ctx, config) {
   }
 
   ctx.effect(() => {
-    void runtime.ensureCacheDir().catch((error) => {
+    void runtime.ensureCacheDir().then(() => {
+      // Proactively prepare the gzip-recompressed `x2t.wasm.gz` so even the
+      // very first HTTP LAN client gets native gzip + WebAssembly.compileStreaming
+      // instead of paying a 1.6-4s pure-JS brotli decompression penalty.
+      if (runtime.bundledSdkDir !== null) {
+        void prewarmBundledBrotliWasm(runtime)
+      }
+    }).catch((error) => {
       state.lastError = `cannot create cache directory "${resolved.cacheDir}": ${formatError(error)}`
       runtime.log('warn', state.lastError)
     })
@@ -243,6 +298,21 @@ async function handleRequest(ctx, runtime, req, res) {
       await handleRead(ctx, req, res)
       return
     }
+    // Workspace-relative image assets for Markdown preview.
+    if (pathname === `${ROUTE_PREFIX}/asset` || pathname === `${ROUTE_PREFIX}/asset/`) {
+      await handleAsset(ctx, req, res)
+      return
+    }
+    // Streaming PPTX preview: returns XML manifest (~30 KB) + lazy media entries
+    // so even 35 MB slide decks render slide 1 in < 1 second.
+    if (pathname === `${ROUTE_PREFIX}/pptx-manifest` || pathname === `${ROUTE_PREFIX}/pptx-manifest/`) {
+      await handlePptxManifest(ctx, req, res)
+      return
+    }
+    if (pathname === `${ROUTE_PREFIX}/pptx-entry` || pathname === `${ROUTE_PREFIX}/pptx-entry/`) {
+      await handlePptxEntry(ctx, req, res)
+      return
+    }
     if (method !== 'GET' && method !== 'HEAD') {
       sendJson(res, 405, errorEnvelope('method-error', 'method not allowed'), { allow: 'GET, HEAD' }, head)
       return
@@ -253,7 +323,11 @@ async function handleRequest(ctx, runtime, req, res) {
       return
     }
     if (pathname.startsWith(SDK_PATH_PREFIX)) {
-      await sendSdkAsset(res, pathname, runtime, head)
+      await sendSdkAsset(req, res, pathname, runtime, head)
+      return
+    }
+    if (pathname === DRAWIO_BASE_URL || pathname.startsWith(DRAWIO_PATH_PREFIX)) {
+      await sendDrawioAsset(req, res, pathname, runtime, head)
       return
     }
     sendJson(res, 404, errorEnvelope('not-found', `no route for ${pathname}`), {}, head)
@@ -280,7 +354,7 @@ async function handleRequest(ctx, runtime, req, res) {
 }
 
 /**
- * Accept one browser diagnostic report (`POST /dsh-onlyoffice/diagnostic`).
+ * Accept one browser diagnostic report (`POST /dsh-fast-office/diagnostic`).
  * Bounded body, no response payload: the client fires and forgets.
  * @param {object} runtime
  * @param {object} req
@@ -382,6 +456,9 @@ async function sendStatus(res, runtime, head) {
     pluginVersion: PLUGIN_VERSION,
     version: runtime.resolved.version,
     sdkBaseUrl: SDK_BASE_URL,
+    drawioBaseUrl: DRAWIO_BASE_URL,
+    drawioAvailable: runtime.bundledDrawioDir !== null,
+    features: runtime.features,
     cacheDir: runtime.resolved.cacheDir,
     // `upstreamBase` stays the first (canonical) candidate for older readers;
     // `upstreams` is the complete ordered failover list.
@@ -402,7 +479,7 @@ async function sendStatus(res, runtime, head) {
  * @param {object} runtime
  * @param {boolean} head
  */
-async function sendSdkAsset(res, pathname, runtime, head) {
+async function sendSdkAsset(req, res, pathname, runtime, head) {
   const parsed = parseSdkPath(pathname)
   if (parsed.ok !== true) {
     sendJson(res, parsed.status, errorEnvelope(parsed.code, parsed.message), {}, head)
@@ -424,6 +501,58 @@ async function sendSdkAsset(res, pathname, runtime, head) {
   }
 
   const key = segments.join('/')
+  // DocsAPI.DocEditor.warmUp() loads preload.html in a hidden 0x0 iframe and
+  // pulls 50MB+ of all 3 editors concurrently, starving the active document.
+  if (key === 'web-apps/apps/api/documents/preload.html') {
+    const body = '<!doctype html><html><head><meta charset="utf-8"></head><body></body></html>'
+    res.writeHead(200, {
+      'content-type': 'text/html',
+      'content-length': String(Buffer.byteLength(body)),
+      'cache-control': CACHE_CONTROL,
+      'x-content-type-options': 'nosniff',
+    })
+    res.end(head ? undefined : body)
+    return
+  }
+
+  // 1. Check bundled trimmed offline SDK first (supports pre-compressed .gz files).
+  if (runtime.bundledSdkDir !== null) {
+    // OnlyOffice unconditionally loads 4 large Korean fallback fonts (134, 135,
+    // 179, 182 — 18.5 MB raw) on every document open, adding 1.5-4s of
+    // FreeType WASM parsing even though `081` (Droid Sans Fallback) already
+    // covers CJK. Serve compact `022` (153 KB) instead to keep boot < 3s.
+    if (segments.length === 2 && segments[0] === 'fonts' && BULKY_NON_CN_FALLBACK_FONTS.has(segments[1])) {
+      const compactTarget = cachePathFor(runtime.bundledSdkDir, version, ['fonts', '022'])
+      if (compactTarget !== null) {
+        const gzInfo = await statFile(`${compactTarget}.gz`)
+        if (gzInfo !== null) {
+          runtime.negative.delete(key)
+          await sendPrecompressedFile(req, res, `${compactTarget}.gz`, compactTarget, gzInfo, head)
+          return
+        }
+      }
+    }
+    const bundledTarget = cachePathFor(runtime.bundledSdkDir, version, segments)
+    if (bundledTarget !== null) {
+      const gzInfo = await statFile(`${bundledTarget}.gz`)
+      if (gzInfo !== null) {
+        runtime.negative.delete(key)
+        await sendPrecompressedFile(req, res, `${bundledTarget}.gz`, bundledTarget, gzInfo, head)
+        return
+      }
+      const rawInfo = await statFile(bundledTarget)
+      if (rawInfo !== null) {
+        runtime.negative.delete(key)
+        if (extname(bundledTarget).toLowerCase() === '.wasm' && await isRawBrotliWasm(runtime, bundledTarget)) {
+          await sendBrotliWasmFile(req, res, bundledTarget, rawInfo, head, runtime, version, key)
+          return
+        }
+        await sendFile(req, res, bundledTarget, rawInfo, head, runtime)
+        return
+      }
+    }
+  }
+
   const sharedRoot = runtime.resolved.sharedCacheDir
   const sharedTarget = sharedRoot === null ? null : cachePathFor(sharedRoot, version, segments)
   if (sharedTarget !== null) {
@@ -431,7 +560,7 @@ async function sendSdkAsset(res, pathname, runtime, head) {
     if (shared !== null) {
       runtime.negative.delete(key)
       runtime.log('info', `shared cache hit ${version}/${key}`)
-      await sendFile(res, shared.path, shared.info, head)
+      await sendFile(req, res, shared.path, shared.info, head, runtime)
       return
     }
   }
@@ -439,7 +568,7 @@ async function sendSdkAsset(res, pathname, runtime, head) {
   if (cached !== null) {
     runtime.negative.delete(key)
     runtime.log('info', `cache hit ${version}/${key}`)
-    await sendFile(res, target, cached, head)
+    await sendFile(req, res, target, cached, head, runtime)
     return
   }
 
@@ -449,12 +578,71 @@ async function sendSdkAsset(res, pathname, runtime, head) {
     return
   }
 
+  // When running with bundled offline SDK and upstream fallback disabled:
+  // 1. Fall back missing fonts to a bundled CJK or Latin font instead of 404 —
+  //    OnlyOffice aborts editor boot with a modal "字体未加载" error and never
+  //    fires `onDocumentReady` when ANY requested font 404s.
+  // 2. Fall back non-2x font thumbnail DPR variants to the bundled @2x asset.
+  // 3. Otherwise fail fast with 404 instead of stalling on overseas mirrors.
+  if (runtime.allowUpstreamFallback !== true) {
+    if (runtime.bundledSdkDir !== null) {
+      if (segments.length === 2 && segments[0] === 'fonts') {
+        const fallbackFontId = isCjkFontId(segments[1]) ? '081' : '022'
+        const fallbackTarget = cachePathFor(runtime.bundledSdkDir, version, ['fonts', fallbackFontId])
+        if (fallbackTarget !== null) {
+          const gzInfo = await statFile(`${fallbackTarget}.gz`)
+          if (gzInfo !== null) {
+            await sendPrecompressedFile(req, res, `${fallbackTarget}.gz`, fallbackTarget, gzInfo, head)
+            return
+          }
+          const rawInfo = await statFile(fallbackTarget)
+          if (rawInfo !== null) {
+            await sendFile(req, res, fallbackTarget, rawInfo, head, runtime)
+            return
+          }
+        }
+      }
+      if (/^sdkjs\/common\/Images\/fonts_thumbnail(?:_ea)?(?:@[\d.]+x)?\.png\.bin$/i.test(key)) {
+        const thumbFallback = cachePathFor(
+          runtime.bundledSdkDir,
+          version,
+          ['sdkjs', 'common', 'Images', 'fonts_thumbnail_ea@2x.png.bin'],
+        )
+        if (thumbFallback !== null) {
+          const gzInfo = await statFile(`${thumbFallback}.gz`)
+          if (gzInfo !== null) {
+            await sendPrecompressedFile(req, res, `${thumbFallback}.gz`, thumbFallback, gzInfo, head)
+            return
+          }
+          const rawInfo = await statFile(thumbFallback)
+          if (rawInfo !== null) {
+            await sendFile(req, res, thumbFallback, rawInfo, head, runtime)
+            return
+          }
+        }
+      }
+      if (segments[0] === 'dictionaries') {
+        res.writeHead(200, {
+          'content-type': 'text/plain; charset=utf-8',
+          'content-length': '0',
+          'cache-control': CACHE_CONTROL,
+          'x-content-type-options': 'nosniff',
+        })
+        res.end()
+        return
+      }
+    }
+    rememberMissing(runtime, key, 404)
+    sendJson(res, 404, errorEnvelope('not-found', `bundled SDK has no ${version}/${key}`), {}, head)
+    return
+  }
+
   const upstreams = runtime.resolved.upstreams.map((base) => upstreamUrlFor(base, version, segments))
   runtime.log('info', `cache miss ${version}/${key} -> ${upstreams.join(' | ')}`)
   const result = await claimFetch(runtime, target, () => fetchIntoTarget(runtime, target, upstreams, `${version}/${key}`))
   if (result.ok !== true) {
     const status = normalizeErrorStatus(result.status)
-    if (status === 404) rememberMissing(runtime, key)
+    if (status === 404 || status === 403) rememberMissing(runtime, key, status)
     sendJson(res, status, errorEnvelope('upstream-error', result.message), {}, head)
     return
   }
@@ -465,17 +653,59 @@ async function sendSdkAsset(res, pathname, runtime, head) {
     sendJson(res, 502, errorEnvelope('cache-error', `upstream succeeded but "${target}" is missing`), {}, head)
     return
   }
-  await sendFile(res, target, info, head)
+  await sendFile(req, res, target, info, head, runtime)
 }
 
 /**
- * Remember a definitive 404 so the next request answers immediately instead of
- * walking the mirror chain again.
+ * Serve bundled offline Draw.io static assets from `sdk/drawio/`, preferring
+ * pre-compressed `.gz` siblings when present.
+ */
+async function sendDrawioAsset(req, res, pathname, runtime, head) {
+  if (runtime.bundledDrawioDir === null) {
+    sendJson(res, 404, errorEnvelope('drawio-unavailable', 'bundled Draw.io assets are not present'), {}, head)
+    return
+  }
+  const rest = pathname === DRAWIO_BASE_URL || pathname === DRAWIO_PATH_PREFIX
+    ? 'index.html'
+    : pathname.slice(DRAWIO_PATH_PREFIX.length)
+  if (rest === '' || rest.includes('\u0000') || rest.includes('\\')) {
+    sendJson(res, 400, errorEnvelope('bad-path', 'unsafe Draw.io asset path'), {}, head)
+    return
+  }
+  const segments = rest.split('/')
+  for (const segment of segments) {
+    if (segment === '' || segment === '.' || segment === '..') {
+      sendJson(res, 400, errorEnvelope('bad-path', 'unsafe Draw.io asset path'), {}, head)
+      return
+    }
+  }
+  const target = resolve(runtime.bundledDrawioDir, ...segments)
+  if (!isPathInside(runtime.bundledDrawioDir, target)) {
+    sendJson(res, 400, errorEnvelope('bad-path', 'unsafe Draw.io asset path'), {}, head)
+    return
+  }
+  const gzInfo = await statFile(`${target}.gz`)
+  if (gzInfo !== null) {
+    await sendPrecompressedFile(req, res, `${target}.gz`, target, gzInfo, head)
+    return
+  }
+  const rawInfo = await statFile(target)
+  if (rawInfo !== null) {
+    await sendFile(req, res, target, rawInfo, head, runtime)
+    return
+  }
+  sendJson(res, 404, errorEnvelope('not-found', `Draw.io asset not found: ${rest}`), {}, head)
+}
+
+/**
+ * Remember a definitive 404/403 so the next request answers immediately instead
+ * of walking the mirror chain again.
  * @param {object} runtime
  * @param {string} key SDK-relative asset path
+ * @param {number} [status]
  */
-function rememberMissing(runtime, key) {
-  runtime.negative.set(key, { status: 404, at: Date.now() })
+function rememberMissing(runtime, key, status = 404) {
+  runtime.negative.set(key, { status, at: Date.now() })
   if (runtime.negative.size <= NEGATIVE_CACHE_MAX) return
   const oldest = runtime.negative.keys().next()
   if (oldest.done !== true) runtime.negative.delete(oldest.value)
@@ -679,19 +909,312 @@ function aggregateAttempts(attempts, label) {
  * @param {import('node:fs').Stats} info
  * @param {boolean} head
  */
-async function sendFile(res, target, info, head) {
+const COMPRESSIBLE_EXTS = new Set([
+  '.js', '.mjs', '.cjs', '.html', '.htm', '.css', '.json', '.map',
+  '.wasm', '.xml', '.xsl', '.svg', '.txt', '.csv', '.ttf', '.otf', '.ttc', '',
+])
+
+/**
+ * Chinese font IDs declared in OnlyOffice `AllFonts.js` that may be absent
+ * from the trimmed offline bundle. Falling back to `081` (Droid Sans Fallback)
+ * keeps CJK text legible and prevents OnlyOffice's fatal "fonts not loaded"
+ * modal. Non-Chinese fallback fonts (including bulky Korean/Japanese fallbacks
+ * that OnlyOffice fetches unconditionally on startup) fall back to compact
+ * `022` (Arial, 153 KB) since `081` already provides CJK fallback glyphs.
+ */
+const CJK_FALLBACK_FONT_IDS = new Set(['054', '217'])
+const BULKY_NON_CN_FALLBACK_FONTS = new Set(['134', '135', '179', '182'])
+
+function isCjkFontId(id) {
+  if (CJK_FALLBACK_FONT_IDS.has(id)) return true
+  const num = Number(id)
+  return Number.isInteger(num) && num >= 1000
+}
+
+function acceptsGzip(req) {
+  const ae = req && req.headers ? req.headers['accept-encoding'] : ''
+  return typeof ae === 'string' && /\bgzip\b/i.test(ae)
+}
+
+function acceptsBr(req) {
+  const ae = req && req.headers ? req.headers['accept-encoding'] : ''
+  return typeof ae === 'string' && /\bbr\b/i.test(ae)
+}
+
+/**
+ * Upstream `x2t/x2t.wasm` is stored pre-compressed as raw Brotli (no `\0asm`
+ * magic). Detect that once per path so the host can serve it with native HTTP
+ * `Content-Encoding: br` (HTTPS/localhost) or cached `Content-Encoding: gzip`
+ * (plain HTTP LAN), unlocking `WebAssembly.compileStreaming` in the browser.
+ */
+async function isRawBrotliWasm(runtime, filePath) {
+  const cached = runtime.brotliWasmProbe.get(filePath)
+  if (cached !== undefined) return cached
+  let handle = null
+  try {
+    handle = await fsp.open(filePath, 'r')
+    const head = Buffer.alloc(4)
+    const { bytesRead } = await handle.read(head, 0, 4, 0)
+    const isRawWasm = bytesRead === 4
+      && head[0] === 0x00 && head[1] === 0x61 && head[2] === 0x73 && head[3] === 0x6d
+    const result = bytesRead === 4 && !isRawWasm
+    runtime.brotliWasmProbe.set(filePath, result)
+    return result
+  } catch {
+    return false
+  } finally {
+    await handle?.close().catch(() => {})
+  }
+}
+
+async function ensureBrotliWasmGzipFile(runtime, sourcePath, sourceInfo, version, key) {
+  if (!runtime || !runtime.resolved || !runtime.resolved.cacheDir) return null
+  const safeKey = key.replace(/[^A-Za-z0-9._/-]/g, '_')
+  const gzPath = join(runtime.resolved.cacheDir, '.gz', 'bundled', version, `${safeKey}.gz`)
+  const existing = await statFile(gzPath)
+  if (existing !== null && existing.mtimeMs >= sourceInfo.mtimeMs) {
+    return { path: gzPath, info: existing }
+  }
+  const inflightKey = `br2gz:${gzPath}`
+  const inflight = runtime.inflight.get(inflightKey)
+  if (inflight !== undefined) return inflight
+  const task = (async () => {
+    try {
+      const brBytes = await fsp.readFile(sourcePath)
+      const rawWasm = await brotliDecompressAsync(brBytes)
+      if (rawWasm.length < 4 || rawWasm[0] !== 0x00 || rawWasm[1] !== 0x61 || rawWasm[2] !== 0x73 || rawWasm[3] !== 0x6d) {
+        return null
+      }
+      const compressed = await gzipAsync(rawWasm, { level: 6 })
+      await fsp.mkdir(dirname(gzPath), { recursive: true })
+      const tmp = `${gzPath}${TMP_MARKER}${runtime.nextTmpId()}`
+      await fsp.writeFile(tmp, compressed)
+      await fsp.rename(tmp, gzPath)
+      const gzInfo = await statFile(gzPath)
+      return gzInfo === null ? null : { path: gzPath, info: gzInfo }
+    } catch {
+      return null
+    }
+  })()
+  runtime.inflight.set(inflightKey, task)
+  try {
+    return await task
+  } finally {
+    if (runtime.inflight.get(inflightKey) === task) runtime.inflight.delete(inflightKey)
+  }
+}
+
+async function prewarmBundledBrotliWasm(runtime) {
+  try {
+    const version = runtime.resolved.version
+    const target = cachePathFor(runtime.bundledSdkDir, version, ['x2t', 'x2t.wasm'])
+    if (target === null) return
+    const info = await statFile(target)
+    if (info === null) return
+    if (await isRawBrotliWasm(runtime, target)) {
+      await ensureBrotliWasmGzipFile(runtime, target, info, version, 'x2t/x2t.wasm')
+    }
+  } catch {
+    // Best-effort warm-up only.
+  }
+}
+
+async function sendBrotliWasmFile(req, res, sourcePath, sourceInfo, head, runtime, version, key) {
+  if (acceptsBr(req)) {
+    const headers = {
+      'content-type': 'application/wasm',
+      'content-encoding': 'br',
+      'content-length': String(sourceInfo.size),
+      'cache-control': CACHE_CONTROL,
+      'x-content-type-options': 'nosniff',
+      'x-dsh-wasm-ready': '1',
+      vary: 'Accept-Encoding',
+    }
+    if (head) {
+      res.writeHead(200, headers)
+      res.end()
+      return
+    }
+    const stream = createReadStream(sourcePath)
+    try {
+      await once(stream, 'open')
+    } catch (error) {
+      stream.destroy()
+      throw error
+    }
+    res.writeHead(200, headers)
+    try {
+      await pipeline(stream, res)
+    } catch {
+      res.destroy?.()
+    }
+    return
+  }
+
+  if (acceptsGzip(req)) {
+    const gz = await ensureBrotliWasmGzipFile(runtime, sourcePath, sourceInfo, version, key)
+    if (gz !== null) {
+      const headers = {
+        'content-type': 'application/wasm',
+        'content-encoding': 'gzip',
+        'content-length': String(gz.info.size),
+        'cache-control': CACHE_CONTROL,
+        'x-content-type-options': 'nosniff',
+        'x-dsh-wasm-ready': '1',
+        vary: 'Accept-Encoding',
+      }
+      if (head) {
+        res.writeHead(200, headers)
+        res.end()
+        return
+      }
+      const stream = createReadStream(gz.path)
+      try {
+        await once(stream, 'open')
+      } catch (error) {
+        stream.destroy()
+        throw error
+      }
+      res.writeHead(200, headers)
+      try {
+        await pipeline(stream, res)
+      } catch {
+        res.destroy?.()
+      }
+      return
+    }
+  }
+
   const headers = {
-    'content-type': contentTypeForPath(target),
-    'content-length': String(info.size),
+    'content-type': 'application/wasm',
     'cache-control': CACHE_CONTROL,
     'x-content-type-options': 'nosniff',
+    'x-dsh-wasm-ready': '1',
+    vary: 'Accept-Encoding',
   }
   if (head) {
     res.writeHead(200, headers)
     res.end()
     return
   }
-  const stream = createReadStream(target)
+  const stream = createReadStream(sourcePath)
+  try {
+    await once(stream, 'open')
+  } catch (error) {
+    stream.destroy()
+    throw error
+  }
+  res.writeHead(200, headers)
+  try {
+    await pipeline(stream, createBrotliDecompress(), res)
+  } catch {
+    res.destroy?.()
+  }
+}
+
+function isCompressible(target, size) {
+  if (size < 1024) return false
+  return COMPRESSIBLE_EXTS.has(extname(target).toLowerCase())
+}
+
+async function ensureGzipFile(runtime, target, info) {
+  if (!runtime || !runtime.resolved || !runtime.resolved.cacheDir) return null
+  const rel = relative(runtime.resolved.cacheDir, target)
+  if (!rel || rel.startsWith('..') || rel.startsWith('/')) return null
+  const gzPath = join(runtime.resolved.cacheDir, '.gz', `${rel}.gz`)
+  const existing = await statFile(gzPath)
+  if (existing !== null && existing.mtimeMs >= info.mtimeMs) {
+    return { path: gzPath, info: existing }
+  }
+  const gzKey = `gz:${gzPath}`
+  const inflight = runtime.inflight.get(gzKey)
+  if (inflight !== undefined) return inflight
+  const task = (async () => {
+    try {
+      const raw = await fsp.readFile(target)
+      const compressed = await gzipAsync(raw, { level: 6 })
+      await fsp.mkdir(dirname(gzPath), { recursive: true })
+      const tmp = `${gzPath}${TMP_MARKER}${runtime.nextTmpId()}`
+      await fsp.writeFile(tmp, compressed)
+      await fsp.rename(tmp, gzPath)
+      const gzInfo = await statFile(gzPath)
+      return gzInfo === null ? null : { path: gzPath, info: gzInfo }
+    } catch {
+      return null
+    }
+  })()
+  runtime.inflight.set(gzKey, task)
+  try {
+    return await task
+  } finally {
+    if (runtime.inflight.get(gzKey) === task) runtime.inflight.delete(gzKey)
+  }
+}
+
+/**
+ * Stream a pre-compressed `.gz` file from the bundled SDK.
+ * Sends gzip directly when the client accepts it, or transparently gunzips.
+ */
+async function sendPrecompressedFile(req, res, gzPath, logicalTarget, gzInfo, head) {
+  const useGzip = acceptsGzip(req)
+  const headers = {
+    'content-type': contentTypeForPath(logicalTarget),
+    'cache-control': CACHE_CONTROL,
+    'x-content-type-options': 'nosniff',
+    vary: 'Accept-Encoding',
+    ...(useGzip ? { 'content-encoding': 'gzip', 'content-length': String(gzInfo.size) } : {}),
+  }
+  if (head) {
+    res.writeHead(200, headers)
+    res.end()
+    return
+  }
+  const stream = createReadStream(gzPath)
+  try {
+    await once(stream, 'open')
+  } catch (error) {
+    stream.destroy()
+    throw error
+  }
+  res.writeHead(200, headers)
+  try {
+    if (useGzip) {
+      await pipeline(stream, res)
+    } else {
+      await pipeline(stream, createGunzip(), res)
+    }
+  } catch {
+    res.destroy?.()
+  }
+}
+
+async function sendFile(req, res, target, info, head, runtime) {
+  let filePath = target
+  let fileSize = info.size
+  let encoding = null
+
+  if (acceptsGzip(req) && isCompressible(target, info.size)) {
+    const gz = await ensureGzipFile(runtime, target, info)
+    if (gz !== null && gz.info.size < info.size) {
+      filePath = gz.path
+      fileSize = gz.info.size
+      encoding = 'gzip'
+    }
+  }
+
+  const headers = {
+    'content-type': contentTypeForPath(target),
+    'content-length': String(fileSize),
+    'cache-control': CACHE_CONTROL,
+    'x-content-type-options': 'nosniff',
+    ...(encoding ? { 'content-encoding': encoding, vary: 'Accept-Encoding' } : {}),
+  }
+  if (head) {
+    res.writeHead(200, headers)
+    res.end()
+    return
+  }
+  const stream = createReadStream(filePath)
   try {
     await once(stream, 'open')
   } catch (error) {
@@ -802,7 +1325,7 @@ function sendPlain(res, status, text) {
 /**
  * Route logging. Prefers the host logger (which prefixes console output) and
  * falls back to `console.log` so a DSH context without a logger still records
- * each miss / served-from-cache line with the `[dsh-onlyoffice]` prefix.
+ * each miss / served-from-cache line with the `[dsh-fast-office]` prefix.
  * @param {object} ctx
  * @returns {(level: 'debug' | 'info' | 'warn' | 'error', message: string) => void}
  */

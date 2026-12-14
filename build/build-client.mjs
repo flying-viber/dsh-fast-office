@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// dsh-onlyoffice — see LICENSE and THIRD_PARTY_NOTICES.md.
+// dsh-fast-office — see LICENSE and THIRD_PARTY_NOTICES.md.
 
 /**
- * Two-pass esbuild build for the dsh-onlyoffice browser artifact.
+ * Two-pass esbuild build for the dsh-fast-office browser artifact.
  *
  *   1. `vendor/onlyoffice-web-comp/internal/editor/x2t.worker.ts` → a standalone
  *      IIFE worker bundle (x2t worker + vendored brotli decoder). Its source is
@@ -27,7 +27,7 @@ const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const MINIFY = process.argv.includes('--minify');
 
 /** Bundle id = package name; the client module loader keys on it. */
-const CLIENT_ID = '@dake6767/dsh-onlyoffice';
+const CLIENT_ID = 'dsh-fast-office';
 
 /** Module specifiers the web shell shares into the frozen module table. */
 const CLIENT_EXTERNALS = [
@@ -140,11 +140,11 @@ async function main() {
   await mkdir(dirname(CLIENT_OUT), { recursive: true });
   await mkdir(dirname(CLIENT_ENTRY), { recursive: true });
 
-  console.log('[dsh-onlyoffice] building x2t worker (IIFE)…');
+  console.log('[dsh-fast-office] building x2t worker (IIFE)…');
   const { workerBytes } = await buildWorker();
   console.log(`  → ${WORKER_OUT.replace(ROOT + '/', '')} · ${formatBytes(workerBytes)}`);
 
-  console.log('[dsh-onlyoffice] building client bundle (CJS factory)…');
+  console.log('[dsh-fast-office] building client bundle (CJS factory)…');
   const { clientBytes } = await buildClient();
   console.log(`  → ${CLIENT_OUT.replace(ROOT + '/', '')} · ${formatBytes(clientBytes)}`);
 
@@ -153,10 +153,10 @@ async function main() {
     throw new Error(`lib/client.js is ${formatBytes(clientBytes)}, over the 3 MiB budget.`);
   }
 
-  console.log('[dsh-onlyoffice] client build OK');
+  console.log('[dsh-fast-office] client build OK');
 }
 
 main().catch((error) => {
-  console.error('[dsh-onlyoffice] build failed:', error && error.message ? error.message : error);
+  console.error('[dsh-fast-office] build failed:', error && error.message ? error.message : error);
   process.exitCode = 1;
 });

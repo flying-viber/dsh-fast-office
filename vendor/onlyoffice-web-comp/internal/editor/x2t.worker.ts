@@ -451,6 +451,53 @@ function getWorkerStaticResource(params?: X2tConvertParams) {
   return params?.staticResource ?? getStaticResource();
 }
 
+async function loadX2tWasm(wasmUrl: string): Promise<{
+  compiledModule?: WebAssembly.Module;
+  wasmBinary?: ArrayBuffer;
+}> {
+  // Append a cache-busting query so browsers holding an older immutable raw-brotli
+  // response fetch the new Content-Encoding: br/gzip streaming-ready response.
+  const streamUrl = wasmUrl.includes("?") ? `${wasmUrl}&v=wasm2` : `${wasmUrl}?v=wasm2`;
+  if (typeof fetch === "function") {
+    try {
+      const response = await fetch(streamUrl, { credentials: "same-origin" });
+      if (response.ok) {
+        const isWasmReady = response.headers.get("x-dsh-wasm-ready") === "1";
+        if (
+          isWasmReady &&
+          typeof WebAssembly !== "undefined" &&
+          typeof WebAssembly.compileStreaming === "function"
+        ) {
+          try {
+            const compiledModule = await WebAssembly.compileStreaming(response);
+            return { compiledModule };
+          } catch (streamErr) {
+            console.warn(
+              "[x2t.worker] compileStreaming failed, falling back:",
+              streamErr,
+            );
+            return { wasmBinary: await fetchMaybeBrotliAsset(streamUrl) };
+          }
+        }
+        const buffer = await response.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        if (
+          bytes.length >= 4 &&
+          bytes[0] === 0x00 &&
+          bytes[1] === 0x61 &&
+          bytes[2] === 0x73 &&
+          bytes[3] === 0x6d
+        ) {
+          return { wasmBinary: buffer };
+        }
+      }
+    } catch {
+      // Fall through to legacy brotli-aware loader
+    }
+  }
+  return { wasmBinary: await fetchMaybeBrotliAsset(wasmUrl) };
+}
+
 async function initX2t(params?: X2tConvertParams): Promise<void> {
   if (x2t) return;
 
@@ -459,23 +506,52 @@ async function initX2t(params?: X2tConvertParams): Promise<void> {
   const scriptUrl = resolveSiteUrl(X2T_ORIGIN, staticResource.x2t.script);
   const wasmUrl = resolveSiteUrl(X2T_ORIGIN, staticResource.x2t.wasm);
 
-  const [scriptSource, wasmBinary] = await Promise.all([
+  const [scriptSource, wasmLoaded] = await Promise.all([
     fetchMaybeBrotliScript(scriptUrl),
-    fetchMaybeBrotliAsset(wasmUrl),
+    loadX2tWasm(wasmUrl),
   ]);
+
+  let runtimeReadyResolve!: () => void;
+  let runtimeReadyReject!: (err: unknown) => void;
+  const runtimeReady = new Promise<void>((resolve, reject) => {
+    runtimeReadyResolve = resolve;
+    runtimeReadyReject = reject;
+  });
+
+  const preModule: Record<string, any> = {
+    onRuntimeInitialized: () => runtimeReadyResolve(),
+  };
+
+  if (wasmLoaded.compiledModule) {
+    const compiled = wasmLoaded.compiledModule;
+    preModule.instantiateWasm = (
+      imports: WebAssembly.Imports,
+      successCallback: (
+        instance: WebAssembly.Instance,
+        module: WebAssembly.Module,
+      ) => void,
+    ) => {
+      WebAssembly.instantiate(compiled, imports).then(
+        (instance) => successCallback(instance, compiled),
+        (err) => runtimeReadyReject(err),
+      );
+      return {};
+    };
+  } else if (wasmLoaded.wasmBinary) {
+    preModule.wasmBinary = wasmLoaded.wasmBinary;
+  }
 
   Object.assign(self, {
     __filename: x2tBaseUrl,
-    wasmBinary,
+    Module: preModule,
+    ...(wasmLoaded.wasmBinary ? { wasmBinary: wasmLoaded.wasmBinary } : {}),
   });
 
   executeEmscriptenScript(scriptSource);
 
   x2t = (self as any).Module;
 
-  await new Promise<void>((resolve) => {
-    x2t.onRuntimeInitialized = () => resolve();
-  });
+  await runtimeReady;
 
   try {
     x2t.FS.mkdir("/working");
@@ -500,7 +576,11 @@ async function ensureInit(params?: X2tConvertParams): Promise<void> {
   }
   initResourceKey = resourceKey;
   if (!initPromise) {
-    initPromise = initX2t(params);
+    initPromise = initX2t(params).catch((err) => {
+      initPromise = null;
+      x2t = null;
+      throw err;
+    });
   }
   return initPromise;
 }
@@ -1002,7 +1082,7 @@ async function convert({
  */
 interface WorkerMessage {
   id?: number;
-  type: "convert";
+  type: "convert" | "warmup";
   payload?: any;
 }
 
@@ -1014,6 +1094,12 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
 
   try {
     switch (type) {
+      case "warmup": {
+        await ensureInit(payload);
+        self.postMessage({ id, type: "warmup:done", payload: { ok: true } });
+        break;
+      }
+
       case "convert": {
         await ensureInit(payload);
         const result = await convert(payload);

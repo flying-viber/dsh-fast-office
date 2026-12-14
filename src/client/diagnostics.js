@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// dsh-onlyoffice — see LICENSE and THIRD_PARTY_NOTICES.md.
+// dsh-fast-office — see LICENSE and THIRD_PARTY_NOTICES.md.
 
 /**
  * Browser-side diagnostics for the OnlyOffice views.
@@ -10,7 +10,7 @@
  * UI show the underlying cause instead of a bare "engine failed".
  *
  * It also reports, on a strict budget, to the Host route
- * `POST /dsh-onlyoffice/diagnostic`, which appends the lines to the same
+ * `POST /dsh-fast-office/diagnostic`, which appends the lines to the same
  * `.requests.log` the Host writes assets requests to — so a stuck session can
  * be diagnosed from the Host side.
  */

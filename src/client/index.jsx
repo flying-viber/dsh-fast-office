@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// dsh-onlyoffice — see LICENSE and THIRD_PARTY_NOTICES.md.
+// dsh-fast-office — see LICENSE and THIRD_PARTY_NOTICES.md.
 
 /**
- * Client half of the dsh-onlyoffice plugin.
+ * Client half of the dsh-fast-office plugin.
  *
  * Two integration paths, because DSH can host the file tree in more than one
  * sidebar implementation:
@@ -22,14 +22,23 @@
 
 import { createElement } from 'react';
 import { OfficeView } from './office-view.jsx';
-import { IconDocx, IconPptx, IconXlsx } from './icons.jsx';
+import { MarkdownView } from './markdown-view.jsx';
+import { DrawioView } from './drawio-view.jsx';
+import { PdfView } from './pdf-view.jsx';
+import {
+  IconDocx,
+  IconDrawio,
+  IconMarkdown,
+  IconPdf,
+  IconPptx,
+  IconXlsx,
+} from './icons.jsx';
 import { attachLocale, t } from './i18n.js';
-import { installX2tWorkerFactory } from './sdk.js';
+import { installX2tWorkerFactory, prewarmEngineIdle, resolveHostUrl } from './sdk.js';
 import { installStyles } from './styles.js';
 import { installNativeDocumentPreview } from './native.jsx';
 import { registerEffect } from './effect.js';
 import { installDiagnostics } from './diagnostics.js';
-import { resolveHostUrl } from './sdk.js';
 
 /** Hard requirements: the built-in document preview registry and the slot
  *  registry it renders through. */
@@ -39,13 +48,19 @@ const VIEWER_EXTS = {
   docx: ['docx', 'doc', 'odt', 'rtf'],
   xlsx: ['xlsx', 'xls', 'ods', 'csv'],
   pptx: ['pptx', 'ppt', 'odp'],
+  markdown: ['md', 'markdown'],
+  drawio: ['drawio', 'dio'],
+  pdf: ['pdf'],
 };
 
 function viewerComponent(kind) {
-  const Component = function DshOnlyOfficeFileView(props) {
+  const Component = function DshFastOfficeFileView(props) {
+    if (kind === 'markdown') return createElement(MarkdownView, props);
+    if (kind === 'drawio') return createElement(DrawioView, props);
+    if (kind === 'pdf') return createElement(PdfView, props);
     return createElement(OfficeView, Object.assign({}, props, { kind }));
   };
-  Component.displayName = `DshOnlyOfficeFileView(${kind})`;
+  Component.displayName = `DshFastOfficeFileView(${kind})`;
   return Component;
 }
 
@@ -53,23 +68,32 @@ const COMPONENTS = {
   docx: viewerComponent('docx'),
   xlsx: viewerComponent('xlsx'),
   pptx: viewerComponent('pptx'),
+  markdown: viewerComponent('markdown'),
+  drawio: viewerComponent('drawio'),
+  pdf: viewerComponent('pdf'),
 };
 
 const ICONS = {
   docx: IconDocx,
   xlsx: IconXlsx,
   pptx: IconPptx,
+  markdown: IconMarkdown,
+  drawio: IconDrawio,
+  pdf: IconPdf,
 };
 
 const VIEWER_TITLES = {
   docx: () => t('viewerDocx'),
   xlsx: () => t('viewerXlsx'),
   pptx: () => t('viewerPptx'),
+  markdown: () => t('viewerMarkdown'),
+  drawio: () => t('viewerDrawio'),
+  pdf: () => t('viewerPdf'),
 };
 
-/** The three better-sidebar viewer descriptors (ids / exts / strategy / priority). */
-export const viewerDescriptors = ['docx', 'xlsx', 'pptx'].map((kind) => ({
-  id: `dsh-onlyoffice:${kind}`,
+/** The better-sidebar viewer descriptors (ids / exts / strategy / priority). */
+export const viewerDescriptors = ['docx', 'xlsx', 'pptx', 'markdown', 'drawio', 'pdf'].map((kind) => ({
+  id: `dsh-fast-office:${kind}`,
   title: VIEWER_TITLES[kind],
   icon: (size) => createElement(ICONS[kind], { size }),
   exts: VIEWER_EXTS[kind],
@@ -134,7 +158,7 @@ function installBetterSidebarViewers(ctx) {
       registerEffect(
         ctx,
         () => service.registerFileViewer(descriptor),
-        `dsh-onlyoffice: viewer ${descriptor.id}`,
+        `dsh-fast-office: viewer ${descriptor.id}`,
       );
     }
     return true;
@@ -156,7 +180,7 @@ function installBetterSidebarViewers(ctx) {
         attach(readSidebarService(scoped));
       });
     } catch (error) {
-      console.warn('[dsh-onlyoffice] optional betterSidebar injection failed', error);
+      console.warn('[dsh-fast-office] optional betterSidebar injection failed', error);
     }
   }
 
@@ -174,7 +198,7 @@ function installBetterSidebarViewers(ctx) {
       }, BETTER_SIDEBAR_POLL_MS);
       return () => clearInterval(timer);
     },
-    'dsh-onlyoffice: betterSidebar waiter',
+    'dsh-fast-office: betterSidebar waiter',
   );
 
   return attached;
@@ -186,13 +210,13 @@ function installBetterSidebarViewers(ctx) {
  *   optional `ctx.betterSidebar` and `ctx.locale`).
  */
 export function apply(ctx) {
-  registerEffect(ctx, () => installStyles(), 'dsh-onlyoffice: viewer styles');
+  registerEffect(ctx, () => installStyles(), 'dsh-fast-office: viewer styles');
   registerEffect(
     ctx,
     () =>
       installDiagnostics(async (text) => {
         try {
-          await fetch(resolveHostUrl(ctx, 'dsh-onlyoffice/diagnostic'), {
+          await fetch(resolveHostUrl(ctx, 'dsh-fast-office/diagnostic'), {
             method: 'POST',
             credentials: 'same-origin',
             headers: { 'content-type': 'application/json' },
@@ -203,17 +227,18 @@ export function apply(ctx) {
           // The Host log is best-effort; the same text is always shown in the UI.
         }
       }),
-    'dsh-onlyoffice: diagnostics',
+    'dsh-fast-office: diagnostics',
   );
-  registerEffect(ctx, () => installX2tWorkerFactory(), 'dsh-onlyoffice: x2t worker factory');
-  registerEffect(ctx, () => attachLocale(ctx), 'dsh-onlyoffice: locale tracking');
+  registerEffect(ctx, () => installX2tWorkerFactory(), 'dsh-fast-office: x2t worker factory');
+  registerEffect(ctx, () => prewarmEngineIdle(ctx), 'dsh-fast-office: idle engine prewarm');
+  registerEffect(ctx, () => attachLocale(ctx), 'dsh-fast-office: locale tracking');
 
   const native = installNativeDocumentPreview(ctx);
   const betterSidebar = installBetterSidebarViewers(ctx);
 
   if (!native && !betterSidebar) {
     console.warn(
-      '[dsh-onlyoffice] neither the built-in document preview nor betterSidebar is available; Office viewers were not registered.',
+      '[dsh-fast-office] neither the built-in document preview nor betterSidebar is available; Office viewers were not registered.',
     );
   }
 }

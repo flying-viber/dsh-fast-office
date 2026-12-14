@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "OnlyOffice 文档",
-    "description": "在侧栏以 OnlyOffice 编辑器打开 docx / xlsx / pptx（纯前端静态 SDK，无需文档服务器）。"
+    "title": "极速 OnlyOffice 文档",
+    "description": "Word / Excel / PPT 秒开预览 + 按需 OnlyOffice 完整编辑（内置精简离线 SDK、自动保存）。"
   }
 }

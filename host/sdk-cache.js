@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// dsh-onlyoffice — see LICENSE and THIRD_PARTY_NOTICES.md.
+// dsh-fast-office — see LICENSE and THIRD_PARTY_NOTICES.md.
 
 /**
- * dsh-onlyoffice — pure helpers for the Host half.
+ * dsh-fast-office — pure helpers for the Host half.
  *
  * Everything in this module is a plain function over strings/paths (plus one
  * read-only cache-directory walk) so `node --test` can exercise the whole
@@ -16,13 +16,16 @@ import { promises as fsp } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 
-export const PLUGIN_NAME = '@dake6767/dsh-onlyoffice'
+export const PLUGIN_NAME = 'dsh-fast-office'
 /** Every route this plugin owns lives under this prefix. */
-export const ROUTE_PREFIX = '/dsh-onlyoffice'
+export const ROUTE_PREFIX = '/dsh-fast-office'
 /** The client appends `/onlyoffice/<version>` to this (see docs/BRIEF.md §4). */
-export const SDK_BASE_URL = '/dsh-onlyoffice/sdk'
+export const SDK_BASE_URL = '/dsh-fast-office/sdk'
 /** `GET <SDK_PATH_PREFIX><version>/<rest...>` serves one SDK asset. */
-export const SDK_PATH_PREFIX = '/dsh-onlyoffice/sdk/onlyoffice/'
+export const SDK_PATH_PREFIX = '/dsh-fast-office/sdk/onlyoffice/'
+/** `GET <DRAWIO_PATH_PREFIX><rest...>` serves one offline Draw.io asset. */
+export const DRAWIO_BASE_URL = '/dsh-fast-office/drawio'
+export const DRAWIO_PATH_PREFIX = '/dsh-fast-office/drawio/'
 
 export const DEFAULT_VERSION = '9.4.0-develop'
 /**
@@ -37,7 +40,7 @@ export const DEFAULT_UPSTREAM_BASES = [
   'https://raw.githubusercontent.com/electroluxcode/onlyoffice-web-comp/main/public/packages',
 ]
 export const DEFAULT_UPSTREAM_BASE = DEFAULT_UPSTREAM_BASES[0]
-export const DEFAULT_CACHE_DIRNAME = 'onlyoffice-sdk'
+export const DEFAULT_CACHE_DIRNAME = 'fast-office-sdk'
 export const DEFAULT_DSH_HOME = join(homedir(), '.dsh')
 export const DEFAULT_CACHE_DIR = join(DEFAULT_DSH_HOME, DEFAULT_CACHE_DIRNAME)
 
@@ -68,12 +71,12 @@ export function expandHome(input, home = homedir()) {
 }
 
 /** Environment override shared by every profile on a host (multi-user setups). */
-export const CACHE_DIR_ENV = 'DSH_ONLYOFFICE_CACHE_DIR'
+export const CACHE_DIR_ENV = 'DSH_FAST_OFFICE_CACHE_DIR'
 
 /**
  * Resolve the on-disk cache root.
  *
- * Order: explicit plugin config > `DSH_ONLYOFFICE_CACHE_DIR` >
+ * Order: explicit plugin config > `DSH_FAST_OFFICE_CACHE_DIR` >
  * `$DSH_HOME/onlyoffice-sdk` (with `$DSH_HOME` defaulting to `~/.dsh`).
  * The environment variable exists for multi-user hosts: every platform user
  * then shares one downloaded SDK instead of paying the first-open download
@@ -280,7 +283,7 @@ function validateSegment(raw) {
 }
 
 /**
- * Parse `GET /dsh-onlyoffice/sdk/onlyoffice/<version>/<rest...>`.
+ * Parse `GET /dsh-fast-office/sdk/onlyoffice/<version>/<rest...>`.
  *
  * Note: WHATWG URL normalization already collapses *literal* `.`/`..`
  * segments before we see `pathname`; percent-encoded forms (`%2e%2e`) survive
@@ -418,8 +421,11 @@ const CONTENT_TYPES = {
   '.woff2': 'font/woff2',
   '.eot': 'application/vnd.ms-fontobject',
   '.txt': 'text/plain',
+  '.properties': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
   '.csv': 'text/csv',
   '.pdf': 'application/pdf',
+  '.avif': 'image/avif',
   '.mp4': 'video/mp4',
 }
 
