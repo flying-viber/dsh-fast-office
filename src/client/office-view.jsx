@@ -27,11 +27,15 @@ import {
 } from '../../vendor/onlyoffice-web-comp/index';
 import {
   OfficeViewError,
+  acquireDocumentLock,
   ensureSdkReady,
   errorText,
+  getDocumentLockStatus,
+  heartbeatDocumentLock,
   pptxEntryUrl,
   prewarmSdkForKind,
   readPptxManifest,
+  releaseDocumentLock,
   saveDocumentFile,
   withConversionLock,
   isAutoSaveEnabled,
@@ -55,6 +59,12 @@ const DOCUMENT_READY_TIMEOUT_MS = 180000;
 const LOAD_WATCHDOG_MS = 240000;
 const SLOW_HINT_DELAY_MS = 12000;
 const NOTICE_TIMEOUT_MS = 8000;
+/** Release edit lock and auto-save after 1 minute with no new edits. */
+const EDIT_IDLE_RELEASE_MS = 60000;
+/** Keep active edit lease alive while the user is editing. */
+const LOCK_HEARTBEAT_MS = 15000;
+/** Poll lock status while in preview so users see when edit access frees up. */
+const LOCK_POLL_MS = 5000;
 
 const KIND_TO_FILE_TYPE = {
   docx: FILE_TYPE.DOCX,
@@ -386,6 +396,19 @@ export function OfficeView(props) {
   const [externalUpdate, setExternalUpdate] = useState(null);
   const externalUpdateRef = useRef(null);
   externalUpdateRef.current = externalUpdate;
+  /** Cooperative edit-lease lock state from the host. */
+  const [lockInfo, setLockInfo] = useState(null);
+  /** Active save conflict / lock-lost banner state (pauses auto-save). */
+  const [conflictState, setConflictState] = useState(null);
+  const clientIdRef = useRef(
+    `fo-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+  );
+  const lockOwnedRef = useRef(false);
+  const hasEditActivityRef = useRef(false);
+  const idleReleaseTimerRef = useRef(null);
+  const heartbeatTimerRef = useRef(null);
+  const conflictPausedRef = useRef(false);
+  const markEditActivityRef = useRef(() => {});
 
   const managerRef = useRef(null);
   const mountedRef = useRef(true);
@@ -526,6 +549,10 @@ export function OfficeView(props) {
     setEditorRequested(!fastPreviewCapable);
     setDirty(false);
     setSavedOnce(false);
+    setLockInfo(null);
+    setConflictState(null);
+    conflictPausedRef.current = false;
+    lockOwnedRef.current = false;
     setMode(fastPreviewCapable ? 'preview' : 'edit');
   }, [targetDocKey, fastPreviewCapable]);
 
@@ -632,6 +659,9 @@ export function OfficeView(props) {
             if (cancelled) return;
             rawBuffer = loaded.bytes;
             loadedVersion = loaded.version;
+            if (Number.isFinite(loaded.mtimeMs)) {
+              savedMtimeRef.current = loaded.mtimeMs;
+            }
           } else if (bytes) {
             const u8 = toUint8Array(bytes);
             rawBuffer = u8 ? u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength) : null;
@@ -796,7 +826,7 @@ export function OfficeView(props) {
     autoSaverRef.current?.cancel();
     disposeManager(managerRef.current, containerId);
     managerRef.current = null;
-    savedMtimeRef.current = initialMtime;
+    if (Number.isFinite(initialMtime)) savedMtimeRef.current = initialMtime;
 
     setEditorPhase('loading');
     setEditorError(null);
@@ -849,6 +879,9 @@ export function OfficeView(props) {
           previewBytesRef.current = loaded.bytes;
           file = fileFromBytes(loaded.bytes, fileNameRef.current);
           loadedVersion = loaded.version;
+          if (Number.isFinite(loaded.mtimeMs)) {
+            savedMtimeRef.current = loaded.mtimeMs;
+          }
         } else if (bytes) {
           file = fileFromBytes(bytes, fileNameRef.current);
         } else {
@@ -892,6 +925,8 @@ export function OfficeView(props) {
             if (modeRef.current !== 'edit') return;
             if (ignoreChangesUntilRef.current > Date.now()) return;
             if (mountedRef.current) setDirty(true);
+            markEditActivityRef.current();
+            if (conflictPausedRef.current) return;
             if (!isAutoSaveEnabled()) return;
             autoSaverRef.current?.schedule();
           });
@@ -1026,9 +1061,11 @@ export function OfficeView(props) {
    * bytes) and write it back over the original workspace file. The Host does
    * the authorization and the atomic replace; this only calls it.
    */
-  const saveToFile = useCallback(async (silent = false) => {
+  const saveToFile = useCallback(async (silent = false, options = {}) => {
     const manager = managerRef.current;
-    if (!manager || !canSaveTarget || savingRef.current) return;
+    if (!manager || !canSaveTarget || savingRef.current) return false;
+    const force = Boolean(options && options.force);
+    const saveAsCopy = Boolean(options && options.saveAsCopy);
     savingRef.current = true;
     setBusy('save');
     try {
@@ -1042,8 +1079,20 @@ export function OfficeView(props) {
         path: savePath,
         cwd: saveCwd || undefined,
         mtimeMs: savedMtimeRef.current,
+        clientId: clientIdRef.current,
+        force,
+        saveAsCopy,
         bytes,
       });
+
+      if (saveAsCopy) {
+        if (mountedRef.current) {
+          setDirty(false);
+          showNotice(t('saveAsCopyDone', { fileName: result.fileName || '' }));
+        }
+        return true;
+      }
+
       // Keep preview bytes in sync so returning to preview immediately shows edits.
       const freshBuffer = bytes.slice(0);
       previewBytesRef.current = freshBuffer;
@@ -1065,20 +1114,35 @@ export function OfficeView(props) {
         }
       }
       if (Number.isFinite(result.mtimeMs)) savedMtimeRef.current = result.mtimeMs;
+      conflictPausedRef.current = false;
       // Our own export can emit a change event; do not let it re-schedule.
       ignoreChangesUntilRef.current = Date.now() + 800;
       if (mountedRef.current) {
         setPreviewBytes(freshBuffer);
         setDirty(false);
         setSavedOnce(true);
+        setConflictState(null);
         if (!silent) showNotice(t('savedNotice'));
       }
+      return true;
     } catch (saveError) {
       const code = saveError && saveError.detail ? String(saveError.detail) : '';
       const isConflict = code.includes('conflict');
-      if (mountedRef.current) {
-        showNotice(`${isConflict ? t('saveConflict') : t('saveFailed')}: ${errorText(saveError)}`);
+      const isLocked = code.includes('locked');
+      if (isConflict || isLocked) {
+        conflictPausedRef.current = true;
+        autoSaverRef.current?.cancel();
+        if (mountedRef.current) {
+          setConflictState({
+            reason: isLocked ? 'locked' : 'conflict',
+            message: isLocked ? t('saveLocked') : t('saveConflict'),
+          });
+        }
       }
+      if (mountedRef.current) {
+        showNotice(`${isLocked ? t('saveLocked') : isConflict ? t('saveConflict') : t('saveFailed')}: ${errorText(saveError)}`);
+      }
+      return false;
     } finally {
       savingRef.current = false;
       if (mountedRef.current) setBusy('');
@@ -1095,16 +1159,18 @@ export function OfficeView(props) {
    */
   const applyExternalUpdate = useCallback(() => {
     const pending = externalUpdateRef.current;
-    if (!pending) return;
+    if (!pending && !conflictState) return;
     autoSaverRef.current?.cancel();
     // Any watcher expectation belongs to the old editor; the rebuild is a
     // deliberate user action, not our own save round-trip.
     clearWatcherReloadExpected(saveSessionId, savePath);
+    conflictPausedRef.current = false;
+    setConflictState(null);
     forceRebuildRef.current = true;
     previewBytesRef.current = null;
     setExternalUpdate(null);
     setReloadToken((value) => value + 1);
-  }, [saveSessionId, savePath]);
+  }, [saveSessionId, savePath, conflictState]);
 
   const reload = useCallback(() => {
     // Renderer mode: the preview owns reload (it bumps the revision we load).
@@ -1171,6 +1237,7 @@ export function OfficeView(props) {
   /** Auto-save entry: same guards, but it reports nothing on success. */
   const autoSave = useCallback(() => {
     if (ignoreChangesUntilRef.current > Date.now()) return;
+    if (conflictPausedRef.current) return;
     if (!canUseEditor || !managerRef.current || savingRef.current) return;
     if (readOnly || !hasSaveTarget || !nativeSaveable) return;
     void saveToFile(true);
@@ -1179,6 +1246,145 @@ export function OfficeView(props) {
   autoSaveRef.current = autoSave;
 
   saveRef.current = requestSave;
+
+  // ── Cooperative edit-lease lock & 1-minute idle auto-save/release ────────
+  const stopLockTimers = useCallback(() => {
+    if (idleReleaseTimerRef.current !== null) {
+      clearTimeout(idleReleaseTimerRef.current);
+      idleReleaseTimerRef.current = null;
+    }
+    if (heartbeatTimerRef.current !== null) {
+      clearInterval(heartbeatTimerRef.current);
+      heartbeatTimerRef.current = null;
+    }
+  }, []);
+
+  const releaseOwnedLock = useCallback(
+    (beacon = false) => {
+      stopLockTimers();
+      if (!lockOwnedRef.current || !canSaveTarget) return;
+      lockOwnedRef.current = false;
+      void releaseDocumentLock(ctxRef.current, {
+        sessionId: saveSessionId,
+        path: savePath,
+        cwd: saveCwd || undefined,
+        clientId: clientIdRef.current,
+        beacon,
+      });
+    },
+    [stopLockTimers, canSaveTarget, saveSessionId, savePath, saveCwd],
+  );
+
+  const handleIdleTimeout = useCallback(async () => {
+    idleReleaseTimerRef.current = null;
+    if (!mountedRef.current || modeRef.current !== 'edit') return;
+    autoSaverRef.current?.cancel();
+    const hadChanges = dirtyRef.current;
+    if (hadChanges && canSaveTarget && !readOnlyRef.current && !conflictPausedRef.current && managerRef.current && !savingRef.current) {
+      await saveToFile(true);
+    }
+    releaseOwnedLock(false);
+    if (!mountedRef.current) return;
+    if (fastPreviewCapable) {
+      setMode('preview');
+    } else if (managerRef.current && typeof managerRef.current.setReadOnly === 'function') {
+      try {
+        await managerRef.current.setReadOnly(true);
+        if (mountedRef.current) setReadOnly(true);
+      } catch {
+        /* ignore */
+      }
+    }
+    showNotice(hadChanges ? t('lockIdleReleased') : t('lockIdleReleasedClean'));
+  }, [canSaveTarget, fastPreviewCapable, releaseOwnedLock, saveToFile, showNotice]);
+
+  const scheduleIdleRelease = useCallback(() => {
+    if (idleReleaseTimerRef.current !== null) {
+      clearTimeout(idleReleaseTimerRef.current);
+      idleReleaseTimerRef.current = null;
+    }
+    if (!canSaveTarget || modeRef.current !== 'edit') return;
+    idleReleaseTimerRef.current = setTimeout(() => {
+      void handleIdleTimeout();
+    }, EDIT_IDLE_RELEASE_MS);
+  }, [canSaveTarget, handleIdleTimeout]);
+
+  markEditActivityRef.current = () => {
+    hasEditActivityRef.current = true;
+    scheduleIdleRelease();
+  };
+
+  // While in preview mode, poll lock status so the user sees live availability.
+  useEffect(() => {
+    if (!isPreviewMode || !canSaveTarget) return undefined;
+    let cancelled = false;
+    const poll = async () => {
+      const res = await getDocumentLockStatus(ctxRef.current, {
+        sessionId: saveSessionId,
+        path: savePath,
+        cwd: saveCwd || undefined,
+        clientId: clientIdRef.current,
+      });
+      if (!cancelled && mountedRef.current && res) {
+        setLockInfo(res);
+      }
+    };
+    void poll();
+    const timer = setInterval(() => void poll(), LOCK_POLL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [isPreviewMode, canSaveTarget, saveSessionId, savePath, saveCwd]);
+
+  // While in edit mode, maintain heartbeat + 1-minute idle release timer.
+  useEffect(() => {
+    if (isPreviewMode || !canSaveTarget) {
+      stopLockTimers();
+      return undefined;
+    }
+    scheduleIdleRelease();
+    heartbeatTimerRef.current = setInterval(async () => {
+      if (!lockOwnedRef.current) return;
+      const activity = hasEditActivityRef.current;
+      hasEditActivityRef.current = false;
+      const res = await heartbeatDocumentLock(ctxRef.current, {
+        sessionId: saveSessionId,
+        path: savePath,
+        cwd: saveCwd || undefined,
+        clientId: clientIdRef.current,
+        activity,
+      });
+      if (res && res.owned === false && mountedRef.current) {
+        lockOwnedRef.current = false;
+        conflictPausedRef.current = true;
+        autoSaverRef.current?.cancel();
+        stopLockTimers();
+        setLockInfo(res);
+        setConflictState({ reason: 'locked', message: t('lockLostNotice') });
+        showNotice(t('lockLostNotice'));
+      }
+    }, LOCK_HEARTBEAT_MS);
+    return () => {
+      stopLockTimers();
+    };
+  }, [isPreviewMode, canSaveTarget, saveSessionId, savePath, saveCwd, scheduleIdleRelease, stopLockTimers, showNotice]);
+
+  // Release lock cleanly on page unload or component unmount.
+  useEffect(() => {
+    const onUnload = () => releaseOwnedLock(true);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', onUnload);
+      window.addEventListener('beforeunload', onUnload);
+    }
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('pagehide', onUnload);
+        window.removeEventListener('beforeunload', onUnload);
+      }
+      releaseOwnedLock(true);
+    };
+  }, [releaseOwnedLock]);
 
   const handlePreviewReady = useCallback(() => {
     prewarmDisposeRef.current?.();
@@ -1203,13 +1409,41 @@ export function OfficeView(props) {
     setMode('edit');
   }, []);
 
-  const enterEditMode = useCallback(() => {
+  const enterEditMode = useCallback(async () => {
+    if (canSaveTarget) {
+      const res = await acquireDocumentLock(ctxRef.current, {
+        sessionId: saveSessionId,
+        path: savePath,
+        cwd: saveCwd || undefined,
+        clientId: clientIdRef.current,
+      });
+      if (!mountedRef.current) return;
+      if (res) {
+        setLockInfo(res);
+        if (!res.acquired) {
+          const holder = (res.lock && res.lock.holder) || t('lockOtherUser');
+          showNotice(t('lockBusyNotice', { holder }));
+          return;
+        }
+        lockOwnedRef.current = true;
+      }
+    }
+
+    conflictPausedRef.current = false;
+    setConflictState(null);
     if (bgBootTimerRef.current !== null) {
       clearTimeout(bgBootTimerRef.current);
       bgBootTimerRef.current = null;
     }
     prewarmDisposeRef.current?.();
     prewarmDisposeRef.current = null;
+    if (externalUpdateRef.current) {
+      clearWatcherReloadExpected(saveSessionId, savePath);
+      forceRebuildRef.current = true;
+      previewBytesRef.current = null;
+      setExternalUpdate(null);
+      setReloadToken((v) => v + 1);
+    }
     setMode('edit');
     setEditorRequested(true);
     if (editorPhaseRef.current === 'error') {
@@ -1227,16 +1461,17 @@ export function OfficeView(props) {
         }
       });
     }
-  }, [containerId]);
+  }, [containerId, canSaveTarget, saveSessionId, savePath, saveCwd, showNotice]);
 
   const returnToPreview = useCallback(async () => {
     if (!fastPreviewCapable) return;
     autoSaverRef.current?.cancel();
-    if (dirtyRef.current && canSaveTarget && !readOnlyRef.current && managerRef.current && !savingRef.current) {
+    if (dirtyRef.current && canSaveTarget && !readOnlyRef.current && !conflictPausedRef.current && managerRef.current && !savingRef.current) {
       await saveToFile(true);
     }
+    releaseOwnedLock(false);
     if (mountedRef.current) setMode('preview');
-  }, [fastPreviewCapable, canSaveTarget, saveToFile]);
+  }, [fastPreviewCapable, canSaveTarget, saveToFile, releaseOwnedLock]);
 
   const loadingLabel =
     activePhase === 'opening'
@@ -1246,6 +1481,9 @@ export function OfficeView(props) {
         : activePhase === 'rendering'
           ? t('rendering')
           : t('loadingEngine');
+
+  const lockedByOther = Boolean(lockInfo && lockInfo.locked && !lockInfo.owned);
+  const lockHolderLabel = (lockInfo && lockInfo.lock && lockInfo.lock.holder) || t('lockOtherUser');
 
   return (
     <div
@@ -1282,9 +1520,9 @@ export function OfficeView(props) {
           <button
             type="button"
             className="dshoo-btn dshoo-btn-primary"
-            disabled={!ready || busy !== ''}
-            onClick={enterEditMode}
-            title={t('editDocument')}
+            disabled={!ready || busy !== '' || lockedByOther}
+            onClick={() => void enterEditMode()}
+            title={lockedByOther ? t('lockBusyNotice', { holder: lockHolderLabel }) : t('editDocument')}
           >
             {t('editDocument')}
           </button>
@@ -1335,7 +1573,40 @@ export function OfficeView(props) {
         </button>
       </div>
 
-      {externalUpdate ? (
+      {isPreviewMode && lockedByOther ? (
+        <div className="dshoo-notice dshoo-notice-action" role="status">
+          <span>{t('lockOtherEditing', { holder: lockHolderLabel })}</span>
+        </div>
+      ) : null}
+
+      {conflictState ? (
+        <div className="dshoo-notice dshoo-notice-action" role="alert">
+          <span>{conflictState.message}</span>
+          <button
+            type="button"
+            className="dshoo-btn dshoo-btn-primary"
+            onClick={() => void saveToFile(false, { saveAsCopy: true })}
+            disabled={busy !== ''}
+          >
+            {t('saveAsCopy')}
+          </button>
+          <button type="button" className="dshoo-btn" onClick={applyExternalUpdate} disabled={busy !== ''}>
+            {t('externalReload')}
+          </button>
+          {conflictState.reason !== 'locked' ? (
+            <button
+              type="button"
+              className="dshoo-btn"
+              onClick={() => void saveToFile(false, { force: true })}
+              disabled={busy !== ''}
+            >
+              {t('forceOverwrite')}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {externalUpdate && !conflictState ? (
         <div className="dshoo-notice dshoo-notice-action" role="status">
           <span>{t('externalChanged')}</span>
           <button type="button" className="dshoo-btn" onClick={applyExternalUpdate} disabled={busy !== ''}>

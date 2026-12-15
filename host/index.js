@@ -43,6 +43,7 @@ const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const DEFAULT_BUNDLED_SDK_DIR = join(PACKAGE_ROOT, 'sdk')
 
 import { handleAsset, handleRead, handleSave, SAVE_ROUTE } from './save.js'
+import { createLockManager, handleLock, LOCK_ROUTE } from './lock.js'
 import { handlePptxEntry, handlePptxManifest } from './pptx-stream.js'
 import {
   CACHE_CONTROL,
@@ -184,6 +185,7 @@ export function apply(ctx, config) {
       autoSave: config !== null && config !== undefined && typeof config === 'object' && config.autoSave === true,
       maxSaveBytes: pickMaxSaveBytes(config),
     },
+    lockManager: createLockManager(),
   }
 
   // Log invalid config values instead of failing activation: the routes still
@@ -284,13 +286,21 @@ async function handleRequest(ctx, runtime, req, res) {
       await receiveDiagnostic(runtime, req, res)
       return
     }
+    // Cooperative edit-lease lock (status / acquire / heartbeat / release).
+    if (pathname === LOCK_ROUTE || pathname === `${LOCK_ROUTE}/`) {
+      await handleLock(ctx, req, res, runtime.lockManager)
+      return
+    }
     // Save-back: the plugin's only write path (POST, raw document bytes).
     if (pathname === SAVE_ROUTE || pathname === `${SAVE_ROUTE}/`) {
       if (runtime.save.enabled !== true) {
         sendJson(res, 403, errorEnvelope('save-disabled', 'save-back is disabled by configuration'), {}, head)
         return
       }
-      await handleSave(ctx, req, res, { maxSaveBytes: runtime.save.maxSaveBytes })
+      await handleSave(ctx, req, res, {
+        maxSaveBytes: runtime.save.maxSaveBytes,
+        lockManager: runtime.lockManager,
+      })
       return
     }
     // Document bytes for the built-in preview's `renderer` loading mode.

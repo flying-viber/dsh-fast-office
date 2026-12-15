@@ -25,7 +25,7 @@
  * directory outside the profile's `node_modules`.
  */
 import { promises as fsp } from 'node:fs'
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 /**
  * Extensions this plugin may write back (lower case, no dot).
@@ -246,15 +246,62 @@ async function writeAtomic(hostPath, bytes) {
 }
 
 /**
+ * Resolve and validate a workspace document path for read/save/lock routes.
+ * @param {object} ctx
+ * @param {{ sessionId: string | null, path: string | null, cwd?: string }} input
+ * @returns {Promise<{ hostPath: string, resolvedTarget: object, extension: string }>}
+ */
+export async function resolveDocumentPath(ctx, { sessionId, path, cwd: explicitCwd }) {
+  if (!isSafeSegment(sessionId) || !isSafeSegment(path)) {
+    throw new SaveError('bad-request', 'sessionId and path are required')
+  }
+  const extension = extname(path).slice(1).toLowerCase()
+  if (!READABLE_EXTENSIONS.has(extension)) {
+    throw new SaveError('unsupported-extension', `refusing to access ".${extension}"`, 415)
+  }
+  const cwd = await resolveCwd(ctx, sessionId, explicitCwd)
+  if (!cwd) {
+    throw new SaveError('no-cwd', 'the session directory is unknown, so the target cannot be validated', 409)
+  }
+  const resolvedTarget = await resolveTarget(ctx, { sessionId, path, cwd })
+  const hostPath = resolvedTarget.hostPath
+  if (typeof hostPath !== 'string' || !isAbsolute(hostPath)) {
+    throw new SaveError('no-host-path', 'the workspace filesystem did not yield a valid host path', 409)
+  }
+  return { hostPath, resolvedTarget, extension }
+}
+
+/** Build a sibling conflict-copy path (`name.conflict-YYYYMMDD-HHmmss.ext`). */
+async function allocateConflictCopyPath(hostPath) {
+  const dir = dirname(hostPath)
+  const ext = extname(hostPath)
+  const stem = basename(hostPath, ext)
+  const now = new Date()
+  const pad = (n) => String(n).padStart(2, '0')
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+  for (let i = 0; i < 20; i += 1) {
+    const suffix = i === 0 ? '' : `-${i}`
+    const candidate = join(dir, `${stem}.conflict-${stamp}${suffix}${ext}`)
+    try {
+      await fsp.access(candidate)
+    } catch {
+      return candidate
+    }
+  }
+  return join(dir, `${stem}.conflict-${Date.now()}${ext}`)
+}
+
+/**
  * Handle one save request. Admission (the connection fence) is the caller's
  * job; everything else is here.
  * @param {object} ctx plugin context
  * @param {object} req node request
  * @param {object} res node response
- * @param {{ maxSaveBytes?: number }} [options]
+ * @param {{ maxSaveBytes?: number, lockManager?: object }} [options]
  */
 export async function handleSave(ctx, req, res, options = {}) {
   const maxSaveBytes = Number.isInteger(options.maxSaveBytes) ? options.maxSaveBytes : DEFAULT_MAX_SAVE_BYTES
+  const lockManager = options.lockManager
   try {
     if (typeof req.method === 'string' && req.method.toUpperCase() !== 'POST') {
       throw new SaveError('method-error', 'method not allowed', 405)
@@ -270,6 +317,10 @@ export async function handleSave(ctx, req, res, options = {}) {
     const sessionId = url.searchParams.get('sessionId')
     const path = url.searchParams.get('path')
     const explicitCwd = url.searchParams.get('cwd') || undefined
+    const clientId = (url.searchParams.get('clientId') || '').trim()
+    const force = url.searchParams.get('force') === '1'
+    const saveAsCopy = url.searchParams.get('saveAsCopy') === '1'
+
     if (!isSafeSegment(sessionId) || !isSafeSegment(path)) {
       throw new SaveError('bad-request', 'sessionId and path are required')
     }
@@ -290,6 +341,17 @@ export async function handleSave(ctx, req, res, options = {}) {
       throw new SaveError('no-host-path', 'the workspace filesystem did not yield a writable host path', 409)
     }
 
+    if (!saveAsCopy && !force && lockManager && typeof lockManager.checkSaveAllowed === 'function') {
+      const check = lockManager.checkSaveAllowed(hostPath, clientId)
+      if (!check.allowed) {
+        throw new SaveError(
+          'locked',
+          'another user currently holds the edit lock on this file',
+          423,
+        )
+      }
+    }
+
     // Optimistic concurrency: the editor loaded bytes at `mtimeMs`.
     const rawMtime = url.searchParams.get('mtimeMs')
     const expectedMtimeMs = rawMtime === null ? undefined : Number(rawMtime)
@@ -302,7 +364,7 @@ export async function handleSave(ctx, req, res, options = {}) {
     if (before === null) {
       throw new SaveError('not-a-file', 'the target file no longer exists', 409)
     }
-    if (Number.isFinite(expectedMtimeMs) && Number.isFinite(before.mtimeMs)) {
+    if (!saveAsCopy && !force && Number.isFinite(expectedMtimeMs) && Number.isFinite(before.mtimeMs)) {
       // Tolerate sub-millisecond formatting differences from the client.
       if (Math.abs(before.mtimeMs - expectedMtimeMs) > 1.5) {
         throw new SaveError(
@@ -316,6 +378,21 @@ export async function handleSave(ctx, req, res, options = {}) {
     const body = await readBody(req, maxSaveBytes)
     if (body.length === 0 && extension !== 'md' && extension !== 'markdown') {
       throw new SaveError('empty-body', 'refusing to replace the document with an empty body')
+    }
+
+    if (saveAsCopy) {
+      const copyPath = await allocateConflictCopyPath(hostPath)
+      const writtenCopy = await writeAtomic(copyPath, body)
+      sendJson(res, 200, {
+        ok: true,
+        path: copyPath,
+        fileName: basename(copyPath),
+        bytes: writtenCopy.bytes,
+        mtimeMs: writtenCopy.mtimeMs,
+        savedAsCopy: true,
+        version: null,
+      })
+      return
     }
 
     const written = await writeAtomic(hostPath, body)
@@ -421,6 +498,7 @@ export async function handleRead(ctx, req, res, options = {}) {
       'content-length': String(buffer.length),
       'cache-control': 'no-store',
       'x-content-type-options': 'nosniff',
+      'x-dsh-file-mtime': String(info.mtimeMs),
       ...(inline ? { 'content-disposition': 'inline' } : {}),
       ...(resolvedTarget.version === undefined
         ? {}

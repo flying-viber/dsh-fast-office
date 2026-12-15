@@ -575,7 +575,7 @@ export function prewarmEngineIdle(ctx) {
  * @returns {Promise<{ bytes: number, mtimeMs: number, path?: string }>}
  */
 export async function saveDocumentFile(ctx, request) {
-  const { sessionId, path, cwd, mtimeMs, bytes } = request || {};
+  const { sessionId, path, cwd, mtimeMs, clientId, force, saveAsCopy, bytes } = request || {};
   if (!sessionId || !path) {
     throw new OfficeViewError('save', 'the document has no workspace path to save to', 'missing sessionId/path');
   }
@@ -585,6 +585,9 @@ export async function saveDocumentFile(ctx, request) {
   url.searchParams.set('path', path);
   if (cwd) url.searchParams.set('cwd', cwd);
   if (Number.isFinite(mtimeMs)) url.searchParams.set('mtimeMs', String(mtimeMs));
+  if (clientId) url.searchParams.set('clientId', clientId);
+  if (force) url.searchParams.set('force', '1');
+  if (saveAsCopy) url.searchParams.set('saveAsCopy', '1');
 
   let response;
   try {
@@ -700,10 +703,73 @@ export async function readDocumentFile(ctx, request) {
     throw new OfficeViewError('read', 'the document is empty', 'empty body');
   }
 
+  const rawMtime = response.headers.get('x-dsh-file-mtime');
+  const parsedMtime = rawMtime !== null && rawMtime !== '' ? Number(rawMtime) : undefined;
+
   return {
     bytes,
     version: decodeVersionHeader(response.headers.get('x-dsh-file-version')),
+    mtimeMs: Number.isFinite(parsedMtime) ? parsedMtime : undefined,
   };
+}
+
+/**
+ * Cooperative edit-lease lock helpers (`GET/POST /dsh-fast-office/lock`).
+ * Gracefully degrades (returns null) if an older host does not expose `/lock`.
+ */
+function buildLockUrl(ctx, { action, sessionId, path, cwd, clientId, holder, activity, force }) {
+  const url = new URL(resolveHostUrl(ctx, 'dsh-fast-office/lock'));
+  url.searchParams.set('action', action);
+  url.searchParams.set('sessionId', sessionId);
+  url.searchParams.set('path', path);
+  if (cwd) url.searchParams.set('cwd', cwd);
+  if (clientId) url.searchParams.set('clientId', clientId);
+  if (holder) url.searchParams.set('holder', holder);
+  if (activity) url.searchParams.set('activity', '1');
+  if (force) url.searchParams.set('force', '1');
+  return url.href;
+}
+
+async function callLockRoute(ctx, params, method = 'POST') {
+  if (!params || !params.sessionId || !params.path) return null;
+  try {
+    const response = await fetch(buildLockUrl(ctx, params), {
+      method,
+      credentials: 'same-origin',
+      headers: { accept: 'application/json' },
+      signal: params.signal,
+    });
+    if (!response.ok) return null;
+    const payload = await response.json();
+    return payload && payload.ok === true ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getDocumentLockStatus(ctx, request) {
+  return callLockRoute(ctx, { ...request, action: 'status' }, 'GET');
+}
+
+export function acquireDocumentLock(ctx, request) {
+  return callLockRoute(ctx, { ...request, action: 'acquire' }, 'POST');
+}
+
+export function heartbeatDocumentLock(ctx, request) {
+  return callLockRoute(ctx, { ...request, action: 'heartbeat' }, 'POST');
+}
+
+export function releaseDocumentLock(ctx, request) {
+  if (!request || !request.sessionId || !request.path || !request.clientId) return Promise.resolve(null);
+  if (request.beacon && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+    try {
+      navigator.sendBeacon(buildLockUrl(ctx, { ...request, action: 'release' }));
+      return Promise.resolve({ ok: true, released: true });
+    } catch {
+      /* fall through to fetch */
+    }
+  }
+  return callLockRoute(ctx, { ...request, action: 'release' }, 'POST');
 }
 
 let workerFactoryInstalled = false;
