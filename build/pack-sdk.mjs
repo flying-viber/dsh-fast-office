@@ -181,7 +181,19 @@ async function main() {
   let gzCount = 0;
 
   for (const { full, rel } of files) {
-    const raw = await fsp.readFile(full);
+    let raw = await fsp.readFile(full);
+    // Normalize TTC faceIndex > 0 to 0 for fonts not bundled in CORE_FONTS
+    // (such as WenQuanYi Zen Hei Mono/Sharp in `217`, AR PL UKai in `054`, and
+    // Asana Math in `055`). In offline mode these fall back to single-face TTF
+    // files (`081` / `022`), where FT_Open_Face(..., faceIndex > 0) fails and
+    // causes zero-advance overlapping glyphs (e.g. 宋体 / SimSun).
+    if (rel === 'sdkjs/common/AllFonts.js') {
+      const text = raw.toString('utf8').replace(
+        /(\["[^"]+",\d+,)[1-9](,-1,-1,-1,-1,-1,-1\])/g,
+        '$10$2',
+      );
+      raw = Buffer.from(text, 'utf8');
+    }
     rawTotal += raw.length;
     const ext = extname(rel).toLowerCase();
     const destFile = join(DEST, ...rel.split('/'));
