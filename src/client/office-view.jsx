@@ -375,6 +375,7 @@ export function OfficeView(props) {
   );
   const [editorRetryToken, setEditorRetryToken] = useState(0);
   const [readOnly, setReadOnly] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [busy, setBusy] = useState('');
   const [dirty, setDirty] = useState(false);
   const [savedOnce, setSavedOnce] = useState(false);
@@ -1482,12 +1483,22 @@ export function OfficeView(props) {
           ? t('rendering')
           : t('loadingEngine');
 
+  useEffect(() => {
+    if (!isFullscreen) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setIsFullscreen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isFullscreen]);
+
   const lockedByOther = Boolean(lockInfo && lockInfo.locked && !lockInfo.owned);
   const lockHolderLabel = (lockInfo && lockInfo.lock && lockInfo.lock.holder) || t('lockOtherUser');
 
   return (
     <div
       className="dshoo-root"
+      data-fullscreen={isFullscreen ? 'true' : undefined}
       title={canSaveTarget ? `${fileName} — ${saveShortcutLabel()} ${t('save')}` : fileName}
       onKeyDown={interceptSaveKey}
     >
@@ -1570,6 +1581,15 @@ export function OfficeView(props) {
           title={t('export')}
         >
           {busy === 'export' ? t('exporting') : t('export')}
+        </button>
+        <button
+          type="button"
+          className="dshoo-btn"
+          aria-pressed={isFullscreen}
+          onClick={() => setIsFullscreen((v) => !v)}
+          title={isFullscreen ? t('exitFullscreen') : t('fullscreen')}
+        >
+          {isFullscreen ? t('exitFullscreen') : t('fullscreen')}
         </button>
       </div>
 

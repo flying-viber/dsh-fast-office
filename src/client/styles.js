@@ -27,6 +27,13 @@ const CSS = `
   font-size: 12px;
   line-height: 1.4;
 }
+.dshoo-root[data-fullscreen="true"] {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  z-index: 9999;
+}
 
 .dshoo-toolbar {
   flex: 0 0 auto;
