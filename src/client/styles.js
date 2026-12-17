@@ -208,9 +208,9 @@ const CSS = `
   border: 1px solid var(--dsw-alias-border-l1);
   padding: 4px 8px;
   box-sizing: border-box;
-  white-space: pre-wrap;
-  word-break: break-word;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: clip;
   vertical-align: middle;
 }
 .dshoo-xlsx-table tbody tr:hover td:not(.dshoo-xlsx-rownum) {
@@ -227,6 +227,21 @@ const CSS = `
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.dshoo-xlsx-col-resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  user-select: none;
+  touch-action: none;
+}
+.dshoo-xlsx-col-resizer:hover,
+.dshoo-xlsx-col-resizer[data-resizing="true"] {
+  background: var(--dsw-alias-brand-primary, #3b82f6);
+  opacity: 0.6;
 }
 .dshoo-xlsx-rownum,
 .dshoo-xlsx-corner {

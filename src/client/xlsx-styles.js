@@ -579,6 +579,11 @@ function parseStylesXml(stylesXml, themeColors) {
       if (align.textAlign) css.textAlign = align.textAlign;
       if (align.verticalAlign) css.verticalAlign = align.verticalAlign;
       if (align.paddingLeft) css.paddingLeft = align.paddingLeft;
+      if (align.wrapText) {
+        css.whiteSpace = 'pre-wrap';
+        css.wordBreak = 'break-word';
+        css.overflowWrap = 'anywhere';
+      }
     }
 
     return Object.keys(css).length > 0 ? css : null;

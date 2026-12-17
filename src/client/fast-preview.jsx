@@ -112,6 +112,8 @@ function XlsxFastPreview({ bytes, onReady, onFallback }) {
   const [parsed, setParsed] = useState(null);
   const [activeSheet, setActiveSheet] = useState(0);
   const [rowLimit, setRowLimit] = useState(INITIAL_ROW_LIMIT);
+  const [customColWidths, setCustomColWidths] = useState({});
+  const [resizingKey, setResizingKey] = useState(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -135,6 +137,7 @@ function XlsxFastPreview({ bytes, onReady, onFallback }) {
           setParsed({ workbook: wb, stylesBySheet });
           setActiveSheet(0);
           setRowLimit(INITIAL_ROW_LIMIT);
+          setCustomColWidths({});
           onReady?.(Math.round(performance.now() - started));
         }
       } catch (error) {
@@ -264,6 +267,54 @@ function XlsxFastPreview({ bytes, onReady, onFallback }) {
 
   if (!workbook || !sheetData) return null;
 
+  const effectiveColWidths = sheetData.colWidths.map((w, ci) => {
+    const k = `${sheetData.name}:${ci}`;
+    return customColWidths[k] ?? w;
+  });
+  const effectiveTotalWidthPx = 44 + effectiveColWidths.reduce((sum, w) => sum + w, 0);
+
+  const startColResize = (e, sheetName, ci, startWidth) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const key = `${sheetName}:${ci}`;
+    const startX = e.clientX;
+    const prevCursor = document.body.style.cursor;
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    setResizingKey(key);
+
+    const onMove = (moveEvent) => {
+      const nextWidth = Math.max(36, Math.min(1200, Math.round(startWidth + (moveEvent.clientX - startX))));
+      setCustomColWidths((prev) => (prev[key] === nextWidth ? prev : { ...prev, [key]: nextWidth }));
+    };
+
+    const onEnd = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onEnd);
+      window.removeEventListener('pointercancel', onEnd);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevUserSelect;
+      setResizingKey(null);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onEnd);
+    window.addEventListener('pointercancel', onEnd);
+  };
+
+  const resetColWidth = (e, sheetName, ci) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const key = `${sheetName}:${ci}`;
+    setCustomColWidths((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
+
   return (
     <div className="dshoo-preview-xlsx">
       {workbook.SheetNames.length > 1 ? (
@@ -292,20 +343,31 @@ function XlsxFastPreview({ bytes, onReady, onFallback }) {
         ) : (
           <table
             className="dshoo-xlsx-table"
-            style={{ width: `${sheetData.totalWidthPx}px` }}
+            style={{ width: `${effectiveTotalWidthPx}px` }}
           >
             <colgroup>
               <col style={{ width: '44px' }} />
-              {sheetData.colWidths.map((w, ci) => (
+              {effectiveColWidths.map((w, ci) => (
                 <col key={sheetData.visibleCols[ci]} style={{ width: `${w}px` }} />
               ))}
             </colgroup>
             <thead>
               <tr>
                 <th className="dshoo-xlsx-corner" />
-                {sheetData.visibleCols.map((c) => (
-                  <th key={c}>{colLetter(c)}</th>
-                ))}
+                {sheetData.visibleCols.map((c, ci) => {
+                  const key = `${sheetData.name}:${ci}`;
+                  return (
+                    <th key={c}>
+                      {colLetter(c)}
+                      <span
+                        className="dshoo-xlsx-col-resizer"
+                        data-resizing={resizingKey === key ? 'true' : undefined}
+                        onPointerDown={(e) => startColResize(e, sheetData.name, ci, effectiveColWidths[ci])}
+                        onDoubleClick={(e) => resetColWidth(e, sheetData.name, ci)}
+                      />
+                    </th>
+                  );
+                })}
               </tr>
             </thead>
             <tbody>
@@ -319,6 +381,7 @@ function XlsxFastPreview({ bytes, onReady, onFallback }) {
                       colSpan={cell.colSpan > 1 ? cell.colSpan : undefined}
                       className={cell.isNum ? 'dshoo-xlsx-num' : undefined}
                       style={cell.style || undefined}
+                      title={cell.text || undefined}
                     >
                       {cell.runs
                         ? cell.runs.map((run, idx) => (
