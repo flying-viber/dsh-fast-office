@@ -15,12 +15,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ensureSdkReady,
   isAutoSaveEnabled,
+  readDocumentFile,
   resolveHostUrl,
   saveDocumentFile,
 } from './sdk.js';
 import { getLang, subscribeLang, t } from './i18n.js';
 import { isSaveShortcut } from './shortcut.js';
 import { isHostDark, subscribeHostTheme } from './theme.js';
+import { isSaveErrorCode, useEditLock } from './use-edit-lock.js';
 
 const AUTOSAVE_DELAY_MS = 1500;
 const EMPTY_DIAGRAM_XML = '<mxfile><diagram name="Page-1"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/></root></mxGraphModel></diagram></mxfile>';
@@ -188,6 +190,7 @@ export function DrawioView({
           cwd: saveCwd || undefined,
           bytes,
           mtimeMs: mtimeMsRef.current,
+          clientId: clientIdRef.current,
         });
         if (result && typeof result.mtimeMs === 'number') {
           mtimeMsRef.current = result.mtimeMs;
@@ -202,7 +205,9 @@ export function DrawioView({
         postToFrame({ action: 'status', message: t('savedShort'), modified: false });
         return true;
       } catch (err) {
-        if (err && err.code === 'conflict') {
+        if (isSaveErrorCode(err, 'locked')) {
+          setNotice(t('saveLocked'));
+        } else if (isSaveErrorCode(err, 'conflict')) {
           setNotice(t('saveConflict'));
         } else {
           setNotice(`${t('saveFailed')}: ${err?.message || err}`);
@@ -214,6 +219,47 @@ export function DrawioView({
     },
     [canSave, ctx, saveSessionId, saveCwd, saveTargetPath, renderer, postToFrame],
   );
+
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
+  const persistXmlRef = useRef(persistXml);
+  persistXmlRef.current = persistXml;
+  const releaseLockRef = useRef(() => {});
+  const clientIdRef = useRef('');
+
+  const {
+    clientId,
+    lockedByOther,
+    acquireLock,
+    releaseLock,
+    markActivity,
+  } = useEditLock({
+    ctx,
+    sessionId: saveSessionId,
+    path: saveTargetPath,
+    cwd: saveCwd || undefined,
+    enabled: canSave,
+    isEditing: mode === 'edit',
+    onIdleTimeout: async () => {
+      clearTimeout(autoSaveTimerRef.current);
+      const hadChanges = dirtyRef.current;
+      if (hadChanges && canSave) {
+        await persistXmlRef.current(xmlRef.current);
+      }
+      releaseLockRef.current(false);
+      setFrameReady(false);
+      setMode('preview');
+      setNotice(hadChanges ? t('lockIdleReleased') : t('lockIdleReleasedClean'));
+    },
+    onLockLost: () => {
+      clearTimeout(autoSaveTimerRef.current);
+      setFrameReady(false);
+      setMode('preview');
+      setNotice(t('lockLostNotice'));
+    },
+  });
+  clientIdRef.current = clientId;
+  releaseLockRef.current = releaseLock;
 
   // Listen for Draw.io embed protocol messages.
   useEffect(() => {
@@ -235,9 +281,13 @@ export function DrawioView({
           autosave: mode === 'edit' ? 1 : 0,
         });
       } else if (msg.event === 'autosave' && typeof msg.xml === 'string') {
+        const changed = msg.xml !== xmlRef.current;
         xmlRef.current = msg.xml;
         const isDirty = msg.xml !== savedXmlRef.current;
         setDirty(isDirty);
+        if (mode === 'edit' && (changed || isDirty)) {
+          markActivity();
+        }
         if (mode === 'edit' && isDirty && canSave && isAutoSaveEnabled()) {
           clearTimeout(autoSaveTimerRef.current);
           autoSaveTimerRef.current = setTimeout(() => {
@@ -264,7 +314,7 @@ export function DrawioView({
       window.removeEventListener('message', onMessage);
       clearTimeout(autoSaveTimerRef.current);
     };
-  }, [mode, canSave, persistXml, postToFrame, fileName]);
+  }, [mode, canSave, persistXml, postToFrame, fileName, markActivity]);
 
   const handleManualSave = useCallback(() => {
     void persistXml(xmlRef.current);
@@ -284,17 +334,45 @@ export function DrawioView({
   }, [mode, canSave, persistXml]);
 
   const handleReturnToPreview = useCallback(async () => {
+    clearTimeout(autoSaveTimerRef.current);
     if (dirty && canSave) {
       await persistXml(xmlRef.current);
     }
+    releaseLock(false);
     setFrameReady(false);
     setMode('preview');
-  }, [dirty, canSave, persistXml]);
+  }, [dirty, canSave, persistXml, releaseLock]);
 
-  const handleEnterEdit = useCallback(() => {
+  const handleEnterEdit = useCallback(async () => {
+    if (canSave) {
+      const res = await acquireLock();
+      if (!res) return;
+      if (!res.acquired) {
+        setNotice(t('lockBusyNotice'));
+        return;
+      }
+      try {
+        const latest = await readDocumentFile(ctx, {
+          sessionId: saveSessionId,
+          path: saveTargetPath,
+          cwd: saveCwd || undefined,
+        });
+        if (latest && latest.bytes) {
+          const text = new TextDecoder('utf-8').decode(latest.bytes).trim() || EMPTY_DIAGRAM_XML;
+          xmlRef.current = text;
+          savedXmlRef.current = text;
+          mtimeMsRef.current = latest.mtimeMs;
+          setDirty(false);
+          if (latest.version) renderer?.loaded?.(latest.version);
+        }
+      } catch {
+        /* keep already loaded diagram if refresh fails */
+      }
+    }
+    setNotice(null);
     setFrameReady(false);
     setMode('edit');
-  }, []);
+  }, [canSave, acquireLock, ctx, saveSessionId, saveTargetPath, saveCwd, renderer]);
 
   const handleExport = useCallback(
     (format) => {
@@ -337,7 +415,9 @@ export function DrawioView({
               type="button"
               className="dshoo-btn dshoo-btn-primary"
               disabled={loading || Boolean(error)}
-              onClick={handleEnterEdit}
+              data-locked={lockedByOther ? 'true' : undefined}
+              title={lockedByOther ? t('lockBusyNotice') : t('drawioEdit')}
+              onClick={() => void handleEnterEdit()}
             >
               {t('drawioEdit')}
             </button>
@@ -375,6 +455,13 @@ export function DrawioView({
           </>
         )}
       </div>
+
+      {mode === 'preview' && lockedByOther ? (
+        <div className="dshoo-lock-banner" role="status" data-testid="dsh-edit-lock-banner">
+          <span className="dshoo-lock-banner-dot" aria-hidden="true" />
+          <span>{t('lockOtherEditing')}</span>
+        </div>
+      ) : null}
 
       {notice ? (
         <div className="dshoo-notice">

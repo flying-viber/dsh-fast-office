@@ -132,6 +132,9 @@ const CSS = `
   color: var(--dsw-alias-bg-base);
   opacity: 0.9;
 }
+.dshoo-btn[data-locked="true"] {
+  opacity: 0.72;
+}
 
 /* ── Fast preview surfaces (docx / xlsx / pptx) ─────────────────────────── */
 .dshoo-preview-scroll {
@@ -383,6 +386,28 @@ const CSS = `
   padding: 0 2px;
 }
 .dshoo-notice button:hover { color: var(--dsw-alias-label-primary); }
+
+.dshoo-lock-banner {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--dsw-alias-state-warn-primary);
+  border-left: 3px solid var(--dsw-alias-state-warn-primary);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-state-warn-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+.dshoo-lock-banner-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--dsw-alias-state-warn-primary);
+}
+.dshoo-lock-banner > span { flex: 1 1 auto; min-width: 0; }
 
 .dshoo-stage {
   position: relative;

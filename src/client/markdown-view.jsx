@@ -15,11 +15,13 @@ import { Marked } from 'marked';
 import {
   ensureSdkReady,
   isAutoSaveEnabled,
+  readDocumentFile,
   resolveHostUrl,
   saveDocumentFile,
 } from './sdk.js';
 import { getLang, subscribeLang, t } from './i18n.js';
 import { isSaveShortcut } from './shortcut.js';
+import { isSaveErrorCode, useEditLock } from './use-edit-lock.js';
 
 const AUTOSAVE_DELAY_MS = 1500;
 
@@ -163,8 +165,45 @@ export function MarkdownView({
   const autoSaveTimerRef = useRef(null);
   const contentRef = useRef('');
   contentRef.current = content;
+  const dirtyRef = useRef(false);
+  const saveRef = useRef(async () => false);
+  const releaseLockRef = useRef(() => {});
+  const clientIdRef = useRef('');
 
   const dirty = content !== savedContent;
+  dirtyRef.current = dirty;
+
+  const {
+    clientId,
+    lockedByOther,
+    acquireLock,
+    releaseLock,
+    markActivity,
+  } = useEditLock({
+    ctx,
+    sessionId: saveSessionId,
+    path: saveTargetPath,
+    cwd: saveCwd || undefined,
+    enabled: canSave,
+    isEditing: mode === 'edit',
+    onIdleTimeout: async () => {
+      clearTimeout(autoSaveTimerRef.current);
+      const hadChanges = dirtyRef.current;
+      if (hadChanges && canSave) {
+        await saveRef.current();
+      }
+      releaseLockRef.current(false);
+      setMode('preview');
+      setNotice(hadChanges ? t('lockIdleReleased') : t('lockIdleReleasedClean'));
+    },
+    onLockLost: () => {
+      clearTimeout(autoSaveTimerRef.current);
+      setMode('preview');
+      setNotice(t('lockLostNotice'));
+    },
+  });
+  clientIdRef.current = clientId;
+  releaseLockRef.current = releaseLock;
 
   const resolveAsset = useCallback(
     (rel) => {
@@ -243,6 +282,7 @@ export function MarkdownView({
         cwd: saveCwd || undefined,
         bytes,
         mtimeMs: mtimeMsRef.current,
+        clientId: clientIdRef.current,
       });
       if (result && typeof result.mtimeMs === 'number') {
         mtimeMsRef.current = result.mtimeMs;
@@ -254,7 +294,9 @@ export function MarkdownView({
       setSavedAt(Date.now());
       return true;
     } catch (err) {
-      if (err && err.code === 'conflict') {
+      if (isSaveErrorCode(err, 'locked')) {
+        setNotice(t('saveLocked'));
+      } else if (isSaveErrorCode(err, 'conflict')) {
         setNotice(t('saveConflict'));
       } else {
         setNotice(`${t('saveFailed')}: ${err?.message || err}`);
@@ -264,6 +306,7 @@ export function MarkdownView({
       setSaving(false);
     }
   }, [canSave, saving, ctx, saveSessionId, saveCwd, saveTargetPath, renderer]);
+  saveRef.current = handleSave;
 
   // Debounced auto-save in edit mode.
   useEffect(() => {
@@ -288,12 +331,43 @@ export function MarkdownView({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [mode, handleSave]);
 
+  const handleEnterEdit = useCallback(async () => {
+    if (canSave) {
+      const res = await acquireLock();
+      if (!res) return;
+      if (!res.acquired) {
+        setNotice(t('lockBusyNotice'));
+        return;
+      }
+      try {
+        const latest = await readDocumentFile(ctx, {
+          sessionId: saveSessionId,
+          path: saveTargetPath,
+          cwd: saveCwd || undefined,
+        });
+        if (latest && latest.bytes) {
+          const text = new TextDecoder('utf-8').decode(latest.bytes);
+          setContent(text);
+          setSavedContent(text);
+          mtimeMsRef.current = latest.mtimeMs;
+          if (latest.version) renderer?.loaded?.(latest.version);
+        }
+      } catch {
+        /* keep already loaded content if refresh fails */
+      }
+    }
+    setNotice(null);
+    setMode('edit');
+  }, [canSave, acquireLock, ctx, saveSessionId, saveTargetPath, saveCwd, renderer]);
+
   const handleReturnToPreview = useCallback(async () => {
+    clearTimeout(autoSaveTimerRef.current);
     if (dirty && canSave) {
       await handleSave();
     }
+    releaseLock(false);
     setMode('preview');
-  }, [dirty, canSave, handleSave]);
+  }, [dirty, canSave, handleSave, releaseLock]);
 
   const applyFormat = useCallback((before, after = '', placeholder = '') => {
     const el = textareaRef.current;
@@ -304,12 +378,13 @@ export function MarkdownView({
     const selected = value.slice(start, end) || placeholder;
     const next = value.slice(0, start) + before + selected + after + value.slice(end);
     setContent(next);
+    markActivity();
     requestAnimationFrame(() => {
       el.focus();
       const cursorStart = start + before.length;
       el.setSelectionRange(cursorStart, cursorStart + selected.length);
     });
-  }, []);
+  }, [markActivity]);
 
   const scrollToHeading = useCallback((id) => {
     const root = previewRef.current;
@@ -356,7 +431,9 @@ export function MarkdownView({
               type="button"
               className="dshoo-btn dshoo-btn-primary"
               disabled={loading || Boolean(error)}
-              onClick={() => setMode('edit')}
+              data-locked={lockedByOther ? 'true' : undefined}
+              title={lockedByOther ? t('lockBusyNotice') : t('editDocument')}
+              onClick={() => void handleEnterEdit()}
             >
               {t('editDocument')}
             </button>
@@ -393,6 +470,13 @@ export function MarkdownView({
           </>
         )}
       </div>
+
+      {mode === 'preview' && lockedByOther ? (
+        <div className="dshoo-lock-banner" role="status" data-testid="dsh-edit-lock-banner">
+          <span className="dshoo-lock-banner-dot" aria-hidden="true" />
+          <span>{t('lockOtherEditing')}</span>
+        </div>
+      ) : null}
 
       {notice ? (
         <div className="dshoo-notice">
@@ -460,7 +544,10 @@ export function MarkdownView({
                   ref={textareaRef}
                   className="dshfo-md-editor"
                   value={content}
-                  onChange={(e) => setContent(e.target.value)}
+                  onChange={(e) => {
+                    setContent(e.target.value);
+                    markActivity();
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === 'Tab') {
                       e.preventDefault();
@@ -469,6 +556,7 @@ export function MarkdownView({
                       const end = el.selectionEnd;
                       const next = contentRef.current.slice(0, start) + '  ' + contentRef.current.slice(end);
                       setContent(next);
+                      markActivity();
                       requestAnimationFrame(() => {
                         el.setSelectionRange(start + 2, start + 2);
                       });

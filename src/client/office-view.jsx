@@ -410,6 +410,7 @@ export function OfficeView(props) {
   const heartbeatTimerRef = useRef(null);
   const conflictPausedRef = useRef(false);
   const markEditActivityRef = useRef(() => {});
+  const releaseOwnedLockRef = useRef(() => {});
 
   const managerRef = useRef(null);
   const mountedRef = useRef(true);
@@ -1019,16 +1020,35 @@ export function OfficeView(props) {
   const toggleReadOnly = useCallback(async () => {
     const manager = managerRef.current;
     if (!manager) return;
+    const nextReadOnly = !manager.getReadOnly();
+    if (!nextReadOnly && canSaveTarget && !lockOwnedRef.current) {
+      const res = await acquireDocumentLock(ctxRef.current, {
+        sessionId: saveSessionId,
+        path: savePath,
+        cwd: saveCwd || undefined,
+        clientId: clientIdRef.current,
+      });
+      if (!mountedRef.current) return;
+      if (res) {
+        setLockInfo(res);
+        if (!res.acquired) {
+          showNotice(t('lockBusyNotice'));
+          return;
+        }
+        lockOwnedRef.current = true;
+      }
+    }
     setBusy('readonly');
     try {
-      await manager.setReadOnly(!manager.getReadOnly());
+      await manager.setReadOnly(nextReadOnly);
       if (mountedRef.current) setReadOnly(Boolean(manager.getReadOnly()));
+      if (nextReadOnly) releaseOwnedLockRef.current(false);
     } catch (toggleError) {
       if (mountedRef.current) showNotice(`${t('readonlyFailed')}: ${errorText(toggleError)}`);
     } finally {
       if (mountedRef.current) setBusy('');
     }
-  }, [showNotice]);
+  }, [canSaveTarget, saveSessionId, savePath, saveCwd, showNotice]);
 
   const exportDocument = useCallback(async () => {
     if (mode === 'preview' && previewBytesRef.current) {
@@ -1275,6 +1295,7 @@ export function OfficeView(props) {
     },
     [stopLockTimers, canSaveTarget, saveSessionId, savePath, saveCwd],
   );
+  releaseOwnedLockRef.current = releaseOwnedLock;
 
   const handleIdleTimeout = useCallback(async () => {
     idleReleaseTimerRef.current = null;
@@ -1404,11 +1425,29 @@ export function OfficeView(props) {
     }, 250);
   }, [kind]);
 
-  const handlePreviewFallback = useCallback(() => {
+  const handlePreviewFallback = useCallback(async () => {
     if (!mountedRef.current) return;
+    if (canSaveTarget && !lockOwnedRef.current) {
+      const res = await acquireDocumentLock(ctxRef.current, {
+        sessionId: saveSessionId,
+        path: savePath,
+        cwd: saveCwd || undefined,
+        clientId: clientIdRef.current,
+      });
+      if (!mountedRef.current) return;
+      if (res) {
+        setLockInfo(res);
+        if (res.acquired) {
+          lockOwnedRef.current = true;
+        } else {
+          setReadOnly(true);
+          showNotice(t('lockBusyNotice'));
+        }
+      }
+    }
     setEditorRequested(true);
     setMode('edit');
-  }, []);
+  }, [canSaveTarget, saveSessionId, savePath, saveCwd, showNotice]);
 
   const enterEditMode = useCallback(async () => {
     if (canSaveTarget) {
@@ -1422,8 +1461,7 @@ export function OfficeView(props) {
       if (res) {
         setLockInfo(res);
         if (!res.acquired) {
-          const holder = (res.lock && res.lock.holder) || t('lockOtherUser');
-          showNotice(t('lockBusyNotice', { holder }));
+          showNotice(t('lockBusyNotice'));
           return;
         }
         lockOwnedRef.current = true;
@@ -1493,7 +1531,6 @@ export function OfficeView(props) {
   }, [isFullscreen]);
 
   const lockedByOther = Boolean(lockInfo && lockInfo.locked && !lockInfo.owned);
-  const lockHolderLabel = (lockInfo && lockInfo.lock && lockInfo.lock.holder) || t('lockOtherUser');
 
   return (
     <div
@@ -1531,9 +1568,10 @@ export function OfficeView(props) {
           <button
             type="button"
             className="dshoo-btn dshoo-btn-primary"
-            disabled={!ready || busy !== '' || lockedByOther}
+            disabled={!ready || busy !== ''}
+            data-locked={lockedByOther ? 'true' : undefined}
             onClick={() => void enterEditMode()}
-            title={lockedByOther ? t('lockBusyNotice', { holder: lockHolderLabel }) : t('editDocument')}
+            title={lockedByOther ? t('lockBusyNotice') : t('editDocument')}
           >
             {t('editDocument')}
           </button>
@@ -1593,9 +1631,10 @@ export function OfficeView(props) {
         </button>
       </div>
 
-      {isPreviewMode && lockedByOther ? (
-        <div className="dshoo-notice dshoo-notice-action" role="status">
-          <span>{t('lockOtherEditing', { holder: lockHolderLabel })}</span>
+      {lockedByOther && (isPreviewMode || readOnly) ? (
+        <div className="dshoo-lock-banner" role="status" data-testid="dsh-edit-lock-banner">
+          <span className="dshoo-lock-banner-dot" aria-hidden="true" />
+          <span>{t('lockOtherEditing')}</span>
         </div>
       ) : null}
 
